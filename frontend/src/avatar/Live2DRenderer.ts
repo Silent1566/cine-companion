@@ -58,6 +58,10 @@ export function resolveMappedExpression(expressionMap: Record<string, string>, e
   return references.find(reference => reference.Name === target) ?? references.find(reference => reference.File === target) ?? null;
 }
 
+export function loadIndexedTextures<T>(references: readonly string[], load: (reference: string, index: number) => Promise<T | null>): Promise<Array<T | null>> {
+  return Promise.all(references.map((reference, index) => load(reference, index)));
+}
+
 function parameterIndex(parameters: CubismParameters, id: string): number { return parameters.ids.indexOf(id); }
 function setParameter(parameters: CubismParameters, id: string, value: number): void {
   const index = parameterIndex(parameters, id); if (index < 0) return;
@@ -108,7 +112,7 @@ export class Live2DRenderer {
   private mouthOpen = 0; private expressionMap: Record<string, string>; private motions: string[] = [];
   private expressionReferences: Live2DExpressionReference[] = []; private expressionDefinitions = new Map<string, Live2DExpressionDefinition>();
   private activeMotion = "idle"; private activeExpression: Live2DExpressionDefinition | null = null; private activeExpressionName = "";
-  private textures: LoadedTexture[] = []; private disposed = false; private onError?: (error: Error) => void;
+  private textures: Array<LoadedTexture | null> = []; private disposed = false; private onError?: (error: Error) => void;
   private modelPath: string; private objectUrls: string[] = []; private loading = true; private loadIssue: string | null = null;
   private model: CubismModel | null = null; private moc: CubismMoc | null = null; private baseParameterValues: Float32Array | null = null;
   private coreRenderer: THREE.WebGLRenderer | null = null; private coreScene = new THREE.Scene();
@@ -153,19 +157,22 @@ export class Live2DRenderer {
       }));
       if (this.disposed) return;
       this.selectActiveExpression();
-      await Promise.all((refs.Textures ?? []).map(async reference => {
+      const texturePaths = refs.Textures ?? []; this.textures = texturePaths.map(() => null);
+      const loadedTextures = await loadIndexedTextures(texturePaths, async (reference, index) => {
         try {
           const blob = await (await this.fetchAsset(this.relativeToModel(reference))).blob(); const url = URL.createObjectURL(blob);
-          if (this.disposed) { URL.revokeObjectURL(url); return; } this.objectUrls.push(url);
+          if (this.disposed) { URL.revokeObjectURL(url); return null; } this.objectUrls.push(url);
           const image = new Image(); image.src = url; await image.decode();
-          if (this.disposed) return;
+          if (this.disposed) return null;
           if (!image.naturalWidth || !image.naturalHeight) throw new Error("Live2D 纹理为空");
-          this.textures.push({ image, url, texture: new THREE.Texture(image) });
-        } catch { /* other textures may still provide a usable preview */ }
-      }));
+          const loaded = { image, url, texture: new THREE.Texture(image) }; this.textures[index] = loaded; return loaded;
+        } catch { return null; /* other textures may still provide a usable preview */ }
+      });
       if (this.disposed) return;
-      if (!this.textures.length && (refs.Textures?.length ?? 0) > 0) this.loadIssue = "纹理文件无法解码";
-      if (this.cubismCoreAvailable && refs.Moc && this.textures.length) {
+      this.textures = loadedTextures;
+      const hasTexture = this.textures.some(texture => texture !== null);
+      if (!hasTexture && (refs.Textures?.length ?? 0) > 0) this.loadIssue = "纹理文件无法解码";
+      if (this.cubismCoreAvailable && refs.Moc && hasTexture) {
         try { await this.upgradeToCubism(this.relativeToModel(refs.Moc)); }
         catch (error) { this.releaseCubism(); this.loadIssue = error instanceof Error ? `${error.message}，正在使用纹理预览` : "Cubism 初始化失败，正在使用纹理预览"; }
       }
@@ -193,7 +200,7 @@ export class Live2DRenderer {
     this.coreRenderer = renderer;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2)); renderer.setClearColor(0x000000, 0); renderer.outputColorSpace = THREE.SRGBColorSpace; renderer.sortObjects = true;
     this.coreCamera.position.z = 3; this.coreCamera.updateProjectionMatrix();
-    for (const item of this.textures) { item.texture.colorSpace = THREE.SRGBColorSpace; item.texture.needsUpdate = true; }
+    for (const item of this.textures) if (item) { item.texture.colorSpace = THREE.SRGBColorSpace; item.texture.needsUpdate = true; }
     this.drawableMeshes = [];
     const count = this.model.drawables.vertexPositions.length;
     for (let index = 0; index < count; index += 1) {
@@ -201,7 +208,7 @@ export class Live2DRenderer {
       const positions = this.model.drawables.vertexPositions[index] ?? []; const uvs = this.model.drawables.vertexUvs[index] ?? []; const indices = this.model.drawables.indices[index] ?? [];
       geometry.setAttribute("position", new THREE.BufferAttribute(this.toVectorPositions(positions), 3));
       geometry.setAttribute("uv", new THREE.BufferAttribute(new Float32Array(Array.from(uvs)), 2)); geometry.setIndex(Array.from(indices));
-      const textureIndex = this.model.drawables.textureIndices[index] ?? -1; const texture = this.textures[textureIndex]?.texture ?? this.textures[0]?.texture ?? null;
+      const textureIndex = this.model.drawables.textureIndices[index] ?? -1; const texture = this.textures[textureIndex]?.texture ?? null;
       const material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, opacity: this.model.drawables.opacities[index] ?? 1, side: THREE.DoubleSide, depthTest: false, depthWrite: false });
       const mesh = new THREE.Mesh(geometry, material); mesh.renderOrder = this.model.drawables.renderOrders[index] ?? index; this.coreScene.add(mesh);
       this.drawableMeshes.push({ mesh, geometry });
@@ -251,7 +258,7 @@ export class Live2DRenderer {
     const breathScale = 1 + Math.sin(time * 1.1) * .012; const speakingScale = 1 + this.mouthOpen * .018;
     ctx.rotate(tilt); ctx.scale(breathScale, breathScale * speakingScale);
     const yOffset = Math.sin(time * 1.15) * height * .012 - param("AngleY") / 30 * height * .04;
-    const images = this.textures.map(texture => texture.image);
+    const images = this.textures.filter((texture): texture is LoadedTexture => texture !== null).map(texture => texture.image);
     if (images.length) {
       const columns = Math.ceil(Math.sqrt(images.length)); const rows = Math.ceil(images.length / columns);
       const areaWidth = width * .78; const areaHeight = height * .83; const cellWidth = areaWidth / columns; const cellHeight = areaHeight / rows;
@@ -290,7 +297,7 @@ export class Live2DRenderer {
   }
   dispose(): void {
     this.disposed = true; cancelAnimationFrame(this.frame); this.observer?.disconnect(); this.releaseCubism();
-    for (const texture of this.textures) texture.texture.dispose(); this.textures = [];
+    for (const texture of this.textures) texture?.texture.dispose(); this.textures = [];
     for (const url of this.objectUrls) URL.revokeObjectURL(url); this.objectUrls = []; this.canvas.remove();
   }
 }

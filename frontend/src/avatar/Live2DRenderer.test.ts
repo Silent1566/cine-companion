@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyCubismFrame, applyExpressionParameters, cleanRelative, createCubismModel, parseLive2DManifest, resolveMappedExpression, type CubismCoreRuntime, type CubismModel, type Live2DExpressionDefinition } from "./Live2DRenderer";
+import { applyCubismFrame, applyExpressionParameters, cleanRelative, createCubismModel, loadIndexedTextures, parseLive2DManifest, resolveMappedExpression, type CubismCoreRuntime, type CubismModel, type Live2DExpressionDefinition } from "./Live2DRenderer";
 import type { AvatarCommand } from "../api/client";
 
 describe("Live2D manifest and paths", () => {
@@ -20,6 +20,17 @@ describe("Live2D manifest and paths", () => {
     expect(cleanRelative("model/expressions/../textures/atlas.png")).toBe("model/textures/atlas.png");
     expect(() => cleanRelative("../../outside/file.png")).toThrow(/路径越界/);
     expect(() => cleanRelative("/rooted/file.png")).toThrow(/绝对路径/);
+  });
+
+  it("preserves manifest texture indices when async loads finish out of order", async () => {
+    const completions: Array<((value: string) => void) | undefined> = [];
+    const loading = loadIndexedTextures(["texture-zero", "texture-one"], (_, index) => new Promise<string>(resolve => {
+      completions[index] = resolve;
+    }));
+    completions[1]?.("decoded-texture-one");
+    await Promise.resolve();
+    completions[0]?.("decoded-texture-zero");
+    await expect(loading).resolves.toEqual(["decoded-texture-zero", "decoded-texture-one"]);
   });
 });
 
