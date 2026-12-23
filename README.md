@@ -31,8 +31,8 @@ chmod +x scripts/start.sh
 
 | 变量 | 作用 | 默认值 |
 | --- | --- | --- |
-| `CINE_HOST` / `CINE_PORT` | 监听地址与端口 | `127.0.0.1` / `8765` |
-| `CINE_DATA_DIR` | 数据与上传目录 | `./data` |
+| `CINE_HOST` / `CINE_PORT` | PC 本地启动监听地址与端口（Docker 固定绑定 `0.0.0.0:8765`，端口映射见 compose） | `127.0.0.1` / `8765` |
+| `CINE_DATA_DIR` | 数据与上传目录；相对路径相对仓库根目录解析 | `<repo>/data` |
 | `CINE_API_TOKEN` | API 认证令牌 | 空（可选） |
 | `CINE_CHAT_BASE_URL` / `CINE_CHAT_MODEL` / `CINE_CHAT_API_KEY` | OpenAI 兼容聊天模型 | 空（可选） |
 | `TMDB_API_KEY` | TMDB 影视数据 | 空（可选） |

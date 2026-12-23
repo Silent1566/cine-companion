@@ -1,8 +1,9 @@
 import logging
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
+from starlette.routing import Match, Route
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
@@ -100,23 +101,43 @@ def create_app(
         return {"ok": True}
 
     static_root = settings.static_dir if settings.static_dir is not None else Path(__file__).resolve().parent.parent / "static"
-    if (static_root / "index.html").is_file():
-        resolved_root = static_root.resolve()
+    resolved_root = static_root.resolve()
+    index_path = resolved_root / "index.html"
 
-        @app.get("/")
-        @app.get("/{full_path:path}")
-        def serve_spa(full_path: str = "") -> FileResponse:
-            if full_path == "api" or full_path.startswith("api/") or full_path == "ws" or full_path.startswith("ws/"):
+    def safe_path(path: Path) -> bool:
+        try:
+            path.resolve().relative_to(resolved_root)
+        except (ValueError, OSError):
+            return False
+        return True
+
+    if safe_path(index_path) and index_path.is_file():
+        def serve_spa(request: Request) -> FileResponse:
+            if not safe_path(index_path) or not index_path.is_file():
                 raise HTTPException(status_code=404, detail="Not Found")
+            full_path = request.path_params.get("full_path", "")
             if "\x00" in full_path:
-                return FileResponse(resolved_root / "index.html")
-            candidate = (resolved_root / full_path).resolve()
-            try:
-                candidate.relative_to(resolved_root)
-            except ValueError:
-                return FileResponse(resolved_root / "index.html")
-            if candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(resolved_root / "index.html")
+                return FileResponse(index_path)
+            current = resolved_root
+            for segment in full_path.split("/"):
+                if not segment or segment == ".":
+                    continue
+                if segment == "..":
+                    return FileResponse(index_path)
+                current = current / segment
+                if current.is_symlink() and not safe_path(current):
+                    return FileResponse(index_path)
+            if safe_path(current) and current.is_file():
+                return FileResponse(current.resolve())
+            return FileResponse(index_path)
 
+        class _SpaRoute(Route):
+            def matches(self, scope):
+                path = scope.get("path", "")
+                if path in {"/api", "/ws"} or path.startswith(("/api/", "/ws/")):
+                    return Match.NONE, {}
+                return super().matches(scope)
+
+        app.router.routes.append(_SpaRoute("/", endpoint=serve_spa, methods=["GET", "HEAD"]))
+        app.router.routes.append(_SpaRoute("/{full_path:path}", endpoint=serve_spa, methods=["GET", "HEAD"]))
     return app

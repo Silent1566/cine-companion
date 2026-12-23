@@ -1,0 +1,12 @@
+.git
+.superpowers
+data
+.env
+.env.*
+frontend/node_modules
+backend/.venv
+backend/static
+**/__pycache__
+**/*.py[cod]
+backend/.pytest_cache
+docs
