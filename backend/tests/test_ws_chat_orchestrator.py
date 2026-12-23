@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from threading import Event
@@ -9,6 +10,7 @@ import pytest
 from anyio import CancelScope
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketTestSession
+from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
 from app.config import Settings
@@ -65,7 +67,9 @@ def _send(
     ws.send_json({"type": event, "id": event_id, "ts": 1, "payload": payload})
 
 
-def _receive_through(ws: WebSocketTestSession, event: str) -> list[dict]:
+def _receive_through(
+    ws: WebSocketTestSession, event: str, *, allow_tts_error: bool = False,
+) -> list[dict]:
     frames = []
     for _ in range(30):
         envelope = ws.receive_json()
@@ -75,7 +79,8 @@ def _receive_through(ws: WebSocketTestSession, event: str) -> list[dict]:
         frames.append(envelope)
         if envelope["type"] == event:
             return frames
-        assert envelope["type"] != "error", envelope
+        if envelope["type"] == "error":
+            assert allow_tts_error and envelope["payload"]["code"] == "tts_error", envelope
     pytest.fail(f"No {event!r} frame in the first 30 messages")
 
 
@@ -166,6 +171,26 @@ def test_ws_rejects_invalid_handshakes(tmp_path: Path, path: str, code: int) -> 
     assert failure.value.code == code
 
 
+def test_ws_requires_bearer_header_but_accepts_raw_query_token(
+    tmp_path: Path,
+) -> None:
+    client = TestClient(create_app(Settings(data_dir=tmp_path, api_token="tok")))
+    path = "/ws/v1/session/persona-default"
+    with pytest.raises(WebSocketDisconnect) as failure:
+        with client.websocket_connect(path, headers={"Authorization": "tok"}):
+            pytest.fail("The server accepted a bare Authorization token")
+    assert failure.value.code == 4401
+
+    with client.websocket_connect(path + "?token=tok"):
+        pass
+    with client.websocket_connect(path, headers={"Authorization": "Bearer tok"}):
+        pass
+    with client.websocket_connect(
+        path + "?token=wrong", headers={"Authorization": "Bearer tok"},
+    ):
+        pass
+
+
 def test_invalid_frames_do_not_drop_connection(tmp_path: Path) -> None:
     client = TestClient(create_app(Settings(data_dir=tmp_path, api_token="tok"), FakeStreamLLM()))
     with client.websocket_connect(
@@ -224,15 +249,46 @@ def test_unsupported_tts_format_emits_error_not_voice_chunk(tmp_path: Path) -> N
     app = create_app(Settings(data_dir=tmp_path), FakeStreamLLM(), OggTTS())
     with TestClient(app).websocket_connect("/ws/v1/session/persona-default") as ws:
         _send(ws, "chat.send", "ogg", text="你好", request_tts=True)
-        for _ in range(8):
-            event = ws.receive_json()
-            assert event["type"] != "voice.chunk", "ogg is not a WS v1 audio format"
-            if event["type"] == "error":
-                break
-        else:
-            pytest.fail("Unsupported TTS format did not emit an error")
+        events = _receive_through(ws, "chat.done", allow_tts_error=True)
+        assert [e["payload"]["code"] for e in events if e["type"] == "error"] == [
+            "tts_error",
+        ]
+        assert not any(e["type"] == "voice.chunk" for e in events)
         _send(ws, "chat.send", "text", text="只发文字")
         assert _receive_through(ws, "chat.done")[-1]["payload"]["turn_id"] == "text"
+
+
+def test_tts_failure_does_not_truncate_or_discard_chat(tmp_path: Path) -> None:
+    class FailingTTS(FakeTTS):
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def synthesize(self, text: str, voice: str) -> tuple[bytes, str]:
+            self.calls.append(text)
+            raise RuntimeError("TTS provider is unavailable")
+
+    tts = FailingTTS()
+    app = create_app(Settings(data_dir=tmp_path, api_token=""), FakeStreamLLM(), tts)
+    with TestClient(app).websocket_connect("/ws/v1/session/persona-default") as ws:
+        _send(ws, "chat.send", "fallback", text="你好", request_tts=True)
+        events = _receive_through(ws, "chat.done", allow_tts_error=True)
+
+    errors = [e["payload"] for e in events if e["type"] == "error"]
+    assert errors == [{
+        "code": "tts_error", "message": "TTS provider is unavailable", "retryable": True,
+    }]
+    deltas = [e["payload"]["delta"] for e in events if e["type"] == "chat.delta"]
+    assert deltas == ["晚上好！", "今晚想看悬疑片吗？"]
+    assert tts.calls == ["晚上好！"]
+    assert events[-2]["type"] == "avatar.command"
+    assert events[-2]["payload"]["speaking"] is False
+    assert events[-1]["payload"] == {
+        "turn_id": "fallback", "full_text": "晚上好！今晚想看悬疑片吗？",
+        "emotion": "happy", "interrupted": False,
+    }
+    history = app.state.memory_store.list_messages("persona-default")
+    assert history[-1]["role"] == "assistant"
+    assert history[-1]["content"] == "晚上好！今晚想看悬疑片吗？"
 
 
 class BlockingLLM(FakeStreamLLM):
@@ -357,6 +413,86 @@ def test_disconnect_closes_in_flight_stream_without_waiting_for_next_delta(
     ]
 
 
+async def test_disconnect_is_received_during_replacement_cleanup(
+    tmp_path: Path,
+) -> None:
+    closing_stream = asyncio.Event()
+    release_stream = asyncio.Event()
+    closed_stream = asyncio.Event()
+    received_disconnect = asyncio.Event()
+    replacements: list[str] = []
+
+    class SlowClosingLLM(FakeStreamLLM):
+        async def stream(
+            self, slot: str, messages: list[dict],
+        ) -> AsyncIterator[str]:
+            if messages[-1]["content"] != "开始":
+                replacements.append(messages[-1]["content"])
+                yield "新的回复。"
+                return
+            try:
+                yield "部分回复。"
+                await asyncio.Future()
+            finally:
+                closing_stream.set()
+                await release_stream.wait()
+                closed_stream.set()
+
+    app = create_app(Settings(data_dir=tmp_path, api_token=""), SlowClosingLLM())
+    inbound: asyncio.Queue[dict] = asyncio.Queue()
+    outbound: asyncio.Queue[dict] = asyncio.Queue()
+    scope = {
+        "type": "websocket",
+        "path": "/ws/v1/session/persona-default",
+        "headers": [],
+        "query_string": b"",
+        "subprotocols": [],
+    }
+
+    async def receive() -> dict:
+        frame = await inbound.get()
+        if frame["type"] == "websocket.disconnect":
+            received_disconnect.set()
+        return frame
+
+    def send_chat(turn_id: str, text: str) -> None:
+        inbound.put_nowait({
+            "type": "websocket.receive",
+            "text": json.dumps({
+                "type": "chat.send", "id": turn_id, "ts": 1,
+                "payload": {"text": text},
+            }),
+        })
+
+    inbound.put_nowait({"type": "websocket.connect"})
+    task = asyncio.create_task(app(scope, receive, outbound.put))
+    disconnect = {"type": "websocket.disconnect", "code": 1000}
+    try:
+        assert (await asyncio.wait_for(outbound.get(), 3))["type"] == "websocket.accept"
+        send_chat("original", "开始")
+        for kind in ("avatar.command", "chat.delta"):
+            frame = await asyncio.wait_for(outbound.get(), 3)
+            assert json.loads(frame["text"])["type"] == kind
+        send_chat("replacement", "换个话题")
+        await asyncio.wait_for(closing_stream.wait(), 3)
+        send_chat("last", "再换一个")
+        inbound.put_nowait(disconnect)
+        await asyncio.wait_for(received_disconnect.wait(), 1)
+        assert not closed_stream.is_set()
+        assert replacements == []
+    finally:
+        release_stream.set()
+        if not received_disconnect.is_set():
+            inbound.put_nowait(disconnect)
+        await asyncio.wait_for(task, 5)
+
+    assert closed_stream.is_set()
+    assert replacements == []
+    assert outbound.empty()
+    history = app.state.memory_store.list_messages("persona-default")
+    assert [row["content"] for row in history] == ["开始", "部分回复。"]
+
+
 class PromptLLM(FakeStreamLLM):
     def __init__(self, failed_embedding: bool = False) -> None:
         self.failed_embedding = failed_embedding
@@ -461,6 +597,8 @@ def test_consolidation_emits_update_at_configured_threshold(
     with TestClient(app).websocket_connect(
         "/ws/v1/session/persona-default",
     ) as ws:
+        _send(ws, "chat.send", "first", text="先聊一句")
+        _receive_through(ws, "chat.done")
         _send(ws, "chat.send", "learn", text="喜欢无声推理")
         events = _receive_through(ws, "memory.updated")
     assert [e["type"] for e in events[-2:]] == ["chat.done", "memory.updated"]
@@ -507,3 +645,76 @@ async def test_cancel_event_interrupts_blocked_stream(tmp_path: Path) -> None:
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_default_consolidation_waits_for_twelve_user_turns(
+    tmp_path: Path,
+) -> None:
+    app = create_app(Settings(data_dir=tmp_path), ConsolidatingLLM())
+    orchestrator = app.state.chat_orchestrator
+    store = app.state.memory_store
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        if kind == "memory.updated":
+            events.append((kind, payload))
+
+    for i in range(11):
+        await orchestrator.handle_chat_turn("persona-default", "session", f"讨论 {i}", emit=emit)
+    assert len(store.list_messages("persona-default", "session", unconsolidated_only=True)) == 22
+    assert events == []
+
+    await orchestrator.handle_chat_turn("persona-default", "session", "最后一轮", emit=emit)
+    assert len(events) == 1 and events[0][1]["added_count"] == 1
+    assert store.list_messages("persona-default", "session", unconsolidated_only=True) == []
+
+
+def test_session_close_consolidates_below_turn_threshold(tmp_path: Path) -> None:
+    app = create_app(Settings(data_dir=tmp_path, api_token=""), ConsolidatingLLM())
+    store = app.state.memory_store
+    handler_finished = Event()
+
+    async def tracked_app(scope: Scope, receive: Receive, send: Send) -> None:
+        await app(scope, receive, send)
+        handler_finished.set()
+
+    with TestClient(tracked_app).websocket_connect(
+        "/ws/v1/session/persona-default",
+    ) as ws:
+        _send(ws, "chat.send", "learn", text="喜欢无声推理")
+        _receive_through(ws, "chat.done")
+        assert store.list_memories("persona-default") == []
+        assert len(store.list_messages("persona-default", unconsolidated_only=True)) == 2
+        # Let the ASGI handler finish before TestClient cancels its scope.
+        ws.close()
+        assert handler_finished.wait(timeout=5)
+    assert [m["summary"] for m in store.list_memories("persona-default")] == ["喜欢无声推理"]
+    assert store.list_messages("persona-default", unconsolidated_only=True) == []
+
+
+async def test_trait_only_consolidation_notifies_without_adding_memories(
+    tmp_path: Path,
+) -> None:
+    class TraitLLM(FakeStreamLLM):
+        async def complete(
+            self, slot: str, messages: list[dict], json_mode: bool = False,
+        ) -> str:
+            return (
+                '{"memories": [], "taste_traits": [{"category": "pacing_pref", '
+                '"label": "喜欢慢节奏", "confidence": 0.95}], "supersede_ids": []}'
+            )
+
+    app = create_app(Settings(data_dir=tmp_path), TraitLLM())
+    orchestrator = app.state.chat_orchestrator
+    orchestrator.consolidation_threshold = 1
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+
+    await orchestrator.handle_chat_turn("persona-default", "session", "喜欢慢节奏", emit=emit)
+    assert app.state.memory_store.list_taste_traits("persona-default")[0]["label"] == "喜欢慢节奏"
+    assert events[-1] == ("memory.updated", {
+        "persona_id": "persona-default", "added_count": 0,
+        "diary_id": None, "new_milestone": None,
+    })

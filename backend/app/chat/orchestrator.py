@@ -130,32 +130,50 @@ class ChatOrchestrator:
             )
         return "\n".join(prompt)
 
-    async def _maybe_consolidate(
-        self, persona_id: str, session_id: str, emit: Emit,
+    async def consolidate_session(
+        self,
+        persona_id: str,
+        session_id: str,
+        *,
+        emit: Emit | None = None,
+        force: bool = False,
     ) -> None:
+        """Consolidate completed turn batches or flush pending rows on close."""
         try:
+            pending = (
+                "FROM messages WHERE persona_id = ? AND session_id = ? "
+                "AND consolidated = 0"
+            )
+            if force:
+                query = "SELECT EXISTS(SELECT 1 " + pending + ")"
+                threshold = 1
+            else:
+                query = "SELECT COUNT(*) " + pending + " AND role = 'user'"
+                threshold = self.consolidation_threshold
             with closing(self.db.connect()) as conn:
-                count = conn.execute(
-                    "SELECT COUNT(*) FROM messages "
-                    "WHERE persona_id = ? AND session_id = ? "
-                    "AND consolidated = 0",
-                    (persona_id, session_id),
-                ).fetchone()[0]
-            # A user-only threshold hit also satisfies the total count.
-            if count < self.consolidation_threshold:
+                count = conn.execute(query, (persona_id, session_id)).fetchone()[0]
+            if count < threshold:
                 return
             result = await self.consolidator.consolidate_messages(
                 persona_id, session_id,
             )
+            added_count = result.get("added_count", 0)
+            milestone = result.get("new_milestone")
+            changed = (
+                added_count > 0
+                or result.get("superseded_count", 0) > 0
+                or result.get("traits_updated", 0) > 0
+                or bool(milestone)
+            )
         except Exception as exc:
             logger.warning("Chat consolidation failed (%s)", type(exc).__name__)
             return
-        if result["added_count"] > 0 or result["new_milestone"]:
+        if emit is not None and changed:
             await emit("memory.updated", {
                 "persona_id": persona_id,
-                "added_count": result["added_count"],
+                "added_count": added_count,
                 "diary_id": None,
-                "new_milestone": result["new_milestone"],
+                "new_milestone": milestone,
             })
 
     async def handle_chat_turn(
@@ -180,6 +198,7 @@ class ChatOrchestrator:
         parts: list[str] = []
         remaining = ""
         seq = 0
+        tts_enabled = request_tts
         interrupted = False
 
         async def emit_avatar(avatar: AvatarCommand, speaking: bool) -> None:
@@ -194,19 +213,30 @@ class ChatOrchestrator:
                 raise asyncio.CancelledError
 
         async def synthesize(sentence: str) -> None:
-            nonlocal seq
+            nonlocal seq, tts_enabled
             check_cancelled()
-            audio, audio_format = await self.voice_service.synthesize(
-                sentence, persona["tts_voice"],
-            )
+            try:
+                audio, audio_format = await self.voice_service.synthesize(
+                    sentence, persona["tts_voice"],
+                )
+                if audio_format not in {"mp3", "wav"}:
+                    raise ValueError("WebSocket TTS requires mp3 or wav")
+                encoded = base64.b64encode(audio).decode("ascii")
+            except Exception as exc:
+                check_cancelled()
+                tts_enabled = False
+                await emit("error", {
+                    "code": "tts_error",
+                    "message": str(exc),
+                    "retryable": True,
+                })
+                return
             check_cancelled()
-            if audio_format not in {"mp3", "wav"}:
-                raise ValueError("WebSocket TTS requires mp3 or wav")
             await emit("voice.chunk", {
                 "turn_id": turn_id,
                 "seq": seq,
                 "format": audio_format,
-                "audio_base64": base64.b64encode(audio).decode("ascii"),
+                "audio_base64": encoded,
                 "text": sentence,
             })
             seq += 1
@@ -215,10 +245,13 @@ class ChatOrchestrator:
             nonlocal remaining
             parts.append(delta)
             await emit("chat.delta", {"turn_id": turn_id, "delta": delta})
-            if request_tts:
+            if tts_enabled:
                 sentences, remaining = split_sentences(remaining + delta)
                 for sentence in sentences:
                     await synthesize(sentence)
+                    if not tts_enabled:
+                        remaining = ""
+                        break
 
         async def stream_reply() -> None:
             nonlocal command, directive
@@ -272,7 +305,7 @@ class ChatOrchestrator:
                         command = AvatarDirector.parse_reply(pending)[1]
                         await emit_avatar(command, speaking=True)
                         await emit_text(pending)
-                if request_tts and remaining.strip():
+                if tts_enabled and remaining.strip():
                     await synthesize(remaining.strip())
             finally:
                 # Some provider streams hold a context owned by this task.
@@ -323,6 +356,6 @@ class ChatOrchestrator:
             "interrupted": interrupted,
         }
         await emit("chat.done", result)
-        if not interrupted:
-            await self._maybe_consolidate(persona_id, session_id, emit)
+        if not interrupted and (cancel_event is None or not cancel_event.is_set()):
+            await self.consolidate_session(persona_id, session_id, emit=emit)
         return result

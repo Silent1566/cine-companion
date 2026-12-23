@@ -38,11 +38,15 @@ class _Turn:
 @router.websocket("/ws/v1/session/{persona_id}")
 async def companion_session(websocket: WebSocket, persona_id: str) -> None:
     state = websocket.app.state
-    token = (
-        websocket.query_params.get("token")
-        or websocket.headers.get("authorization")
-    )
-    if not verify_ws_token(token, state.settings):
+    query_token = websocket.query_params.get("token")
+    auth_header = websocket.headers.get("authorization", "")
+    if not (
+        verify_ws_token(query_token, state.settings)
+        or (
+            auth_header.startswith("Bearer ")
+            and verify_ws_token(auth_header, state.settings)
+        )
+    ):
         await websocket.close(code=4401)
         return
     with closing(state.db.connect()) as conn:
@@ -54,9 +58,10 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
         return
 
     session_id = str(uuid4())
+    orchestrator = state.chat_orchestrator
     send_lock = asyncio.Lock()
     active: _Turn | None = None
-    tasks: set[asyncio.Task[None]] = set()
+    tasks: dict[asyncio.Task[None], _Turn] = {}
     connected = True
     await websocket.accept()
 
@@ -75,7 +80,9 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
             "code": code, "message": message, "retryable": retryable,
         })
 
-    async def run_turn(turn: _Turn, payload: _ChatPayload) -> None:
+    async def run_turn(
+        turn: _Turn, payload: _ChatPayload, previous_turn: _Turn | None,
+    ) -> None:
         async def emit_turn(event_type: str, data: dict) -> None:
             await emit(event_type, data)
             if event_type == "chat.done":
@@ -83,7 +90,11 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
                 turn.finished.set()
 
         try:
-            await state.chat_orchestrator.handle_chat_turn(
+            if previous_turn is not None:
+                await previous_turn.finished.wait()
+            if not connected:
+                return
+            await orchestrator.handle_chat_turn(
                 persona_id,
                 session_id,
                 payload.text,
@@ -106,14 +117,9 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
             turn.finished.set()
 
     def reap_task(task: asyncio.Task[None]) -> None:
-        tasks.discard(task)
+        tasks.pop(task, None)
         if not task.cancelled() and (exc := task.exception()) is not None:
             logger.error("Session task failed (%s)", type(exc).__name__)
-
-    async def stop_active() -> None:
-        if active is not None and not active.finished.is_set():
-            active.cancel.set()
-            await active.finished.wait()
 
     try:
         while True:
@@ -146,10 +152,12 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
                         "invalid_payload", "Expected non-empty text and valid chat options",
                     )
                     continue
-                await stop_active()
+                previous_turn = active
+                if previous_turn is not None and not previous_turn.finished.is_set():
+                    previous_turn.cancel.set()
                 active = _Turn(message.id)
-                task = asyncio.create_task(run_turn(active, payload))
-                tasks.add(task)
+                task = asyncio.create_task(run_turn(active, payload, previous_turn))
+                tasks[task] = active
                 task.add_done_callback(reap_task)
             elif message.type == "audio.interrupt":
                 try:
@@ -161,7 +169,10 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
                         "invalid_payload", "Expected an interrupt turn_id",
                     )
                     continue
-                if active is not None and active.id == interrupt.turn_id:
+                if (
+                    active is not None and active.id == interrupt.turn_id
+                    and not active.finished.is_set()
+                ):
                     active.cancel.set()
             else:
                 await send_error(
@@ -171,11 +182,12 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
         pass
     finally:
         connected = False
-        if active is not None:
-            active.cancel.set()
-        pending = tuple(tasks)
-        for task in pending:
-            if not task.done() and not task.cancelling():
-                task.cancel()
+        pending = tuple(tasks.items())
+        for _, turn in pending:
+            turn.cancel.set()
         if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+            # Drain provider cleanup and any memory write before the close flush.
+            await asyncio.gather(
+                *(task for task, _ in pending), return_exceptions=True,
+            )
+        await orchestrator.consolidate_session(persona_id, session_id, force=True)
