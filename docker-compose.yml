@@ -1,0 +1,14 @@
+services:
+  cine-companion:
+    build: .
+    ports:
+      - "8765:8765"
+    volumes:
+      - "./data:/data"
+    environment:
+      CINE_API_TOKEN: ${CINE_API_TOKEN:-}
+      CINE_CHAT_BASE_URL: ${CINE_CHAT_BASE_URL:-}
+      CINE_CHAT_MODEL: ${CINE_CHAT_MODEL:-}
+      CINE_CHAT_API_KEY: ${CINE_CHAT_API_KEY:-}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+    restart: unless-stopped

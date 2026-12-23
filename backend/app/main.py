@@ -1,6 +1,8 @@
 import logging
+from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
@@ -96,5 +98,25 @@ def create_app(
     @app.get("/api/v1/auth/check", dependencies=[Depends(require_auth)])
     def auth_check() -> dict[str, bool]:
         return {"ok": True}
+
+    static_root = settings.static_dir if settings.static_dir is not None else Path(__file__).resolve().parent.parent / "static"
+    if (static_root / "index.html").is_file():
+        resolved_root = static_root.resolve()
+
+        @app.get("/")
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str = "") -> FileResponse:
+            if full_path == "api" or full_path.startswith("api/") or full_path == "ws" or full_path.startswith("ws/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if "\x00" in full_path:
+                return FileResponse(resolved_root / "index.html")
+            candidate = (resolved_root / full_path).resolve()
+            try:
+                candidate.relative_to(resolved_root)
+            except ValueError:
+                return FileResponse(resolved_root / "index.html")
+            if candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(resolved_root / "index.html")
 
     return app
