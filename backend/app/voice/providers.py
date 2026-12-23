@@ -11,7 +11,8 @@ import edge_tts
 import httpx
 
 from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
-from app.voice.base import STTProvider, TTSProvider
+from collections.abc import AsyncIterator
+from app.voice.base import STTProvider, TTSProvider, split_sentences
 
 
 class EdgeTTSProvider:
@@ -153,6 +154,19 @@ class VoiceService:
             raise ValueError("text must not be empty")
         provider = self.tts_override or self._make_tts()
         return await provider.synthesize(text, voice)
+
+    async def synthesize_sentences(
+        self, text: str, voice: str = "zh-CN-XiaoxiaoNeural"
+    ) -> AsyncIterator[tuple[int, str, bytes, str]]:
+        """Split text into sentences and yield (seq, sentence, audio_bytes, fmt) sequentially."""
+        if not text.strip():
+            raise ValueError("text must not be empty")
+        ready, tail = split_sentences(text)
+        sentences = [*ready, *([tail.strip()] if tail.strip() else [])]
+        provider = self.tts_override or self._make_tts()
+        for seq, sentence in enumerate(sentences):
+            audio_bytes, fmt = await provider.synthesize(sentence, voice)
+            yield seq, sentence, audio_bytes, fmt
 
     async def transcribe(self, audio_bytes: bytes, filename: str = "audio.webm",
                          content_type: str = "audio/webm") -> str:

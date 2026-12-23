@@ -90,18 +90,34 @@ async def put_providers(request: Request) -> dict:
 @router.post("/voice/tts", response_model=None)
 async def synthesize_voice(payload: TTSRequest, request: Request, raw: bool = False) -> Response | dict:
     try:
-        audio_bytes, fmt = await request.app.state.voice_service.synthesize(payload.text, payload.voice)
+        if raw:
+            audio_bytes, fmt = await request.app.state.voice_service.synthesize(payload.text, payload.voice)
+            media_type = _AUDIO_MEDIA_TYPES.get(fmt.lower(), "application/octet-stream")
+            return Response(content=audio_bytes, media_type=media_type)
+        chunks: list[dict] = []
+        raw_parts: list[bytes] = []
+        fmt = "mp3"
+        async for seq, sentence, audio_bytes, chunk_fmt in (
+            request.app.state.voice_service.synthesize_sentences(payload.text, payload.voice)
+        ):
+            fmt = chunk_fmt
+            raw_parts.append(audio_bytes)
+            chunks.append({
+                "seq": seq,
+                "text": sentence,
+                "format": chunk_fmt,
+                "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+            })
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    if raw:
-        media_type = _AUDIO_MEDIA_TYPES.get(fmt.lower(), "application/octet-stream")
-        return Response(content=audio_bytes, media_type=media_type)
+    combined = b"".join(raw_parts)
     return {
         "format": fmt,
-        "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+        "audio_base64": base64.b64encode(combined).decode("ascii"),
         "voice": payload.voice,
+        "chunks": chunks,
     }
 
 
