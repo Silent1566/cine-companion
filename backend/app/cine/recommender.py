@@ -56,9 +56,7 @@ class CineRecommender:
 
     async def recommend(self, persona_id: str, mood_prompt: str, limit: int = 5) -> list[dict]:
         persona = self._persona(persona_id)
-        limit = max(0, min(int(limit), 20))
-        if not limit:
-            return []
+        limit = max(1, min(int(limit), 5))
         traits = self.memory_store.list_taste_traits(persona_id, limit=100)
         with closing(self.db.connect()) as conn:
             past_rows = conn.execute("""SELECT r.user_score,r.user_note,r.season,r.episode,m.title,m.media_key
@@ -118,6 +116,7 @@ class CineRecommender:
         item = dict(row)
         item["genres"] = _json(item.pop("genres_json", None), [])
         item["external_ratings"] = _json(item.pop("external_ratings_json", None), {})
+        item["source_ref"] = _json(item.pop("source_ref_json", None), None)
         return item
 
     async def submit_rating(self, persona_id: str, media_ref: MediaRef, user_score: float, user_note: str = "",
@@ -199,12 +198,13 @@ class CineRecommender:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         params.append(max(0, min(int(limit), 1000)))
         with closing(self.db.connect()) as conn:
-            rows = conn.execute(f"SELECT r.*,m.title,m.external_ratings_json,m.media_type,m.original_title,m.year,m.tmdb_id,m.imdb_id,m.douban_id FROM user_ratings r JOIN media_items m ON m.media_key=r.media_key{where} ORDER BY r.updated_at DESC,r.id LIMIT ?", params).fetchall()
+            rows = conn.execute(f"SELECT r.*,m.title,m.external_ratings_json,m.media_type,m.original_title,m.year,m.tmdb_id,m.imdb_id,m.douban_id,m.source_ref_json FROM user_ratings r JOIN media_items m ON m.media_key=r.media_key{where} ORDER BY r.updated_at DESC,r.id LIMIT ?", params).fetchall()
         output = []
         for row in rows:
             card = dict(row)
             card["external_ratings"] = _json(card.pop("external_ratings_json", None), {})
             card["media_ref"] = {key: card.get(key) for key in
                                  ("media_key", "media_type", "title", "original_title", "year", "tmdb_id", "imdb_id", "douban_id", "season", "episode")}
+            card["media_ref"]["source_ref"] = _json(card.pop("source_ref_json", None), None)
             output.append(card)
         return output

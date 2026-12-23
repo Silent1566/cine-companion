@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from app.auth import verify_ws_token
 from app.config import Settings
-from app.db.database import Database
+from app.db.database import MIGRATIONS, Database
 from app.main import create_app
 from app.schemas.common import AvatarCommand, MediaRef, SourceRef, WsEnvelope
 
@@ -56,9 +56,12 @@ def test_reinitialization_preserves_the_seeded_persona(db: Database) -> None:
         )
         conn.execute("UPDATE personas SET name = 'Edited' WHERE id = 'persona-default'")
 
+    expected_migrations = len(list(MIGRATIONS.glob("*.sql")))
+    with closing(db.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == expected_migrations
     db.initialize()
     with closing(db.connect()) as conn:
-        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == expected_migrations
         assert conn.execute("SELECT name FROM personas").fetchone()["name"] == "Edited"
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 

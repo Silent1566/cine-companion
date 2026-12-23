@@ -17,7 +17,7 @@ class RecommendationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     persona_id: str = Field(min_length=1)
     mood_prompt: str = Field(min_length=1)
-    limit: int = Field(default=5, ge=1, le=20)
+    limit: int = Field(default=5, ge=1, le=5)
 
 
 class MediaStatusRequest(BaseModel):

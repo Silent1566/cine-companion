@@ -166,6 +166,7 @@ def _item(row: Any) -> dict:
     result = dict(row)
     result["genres"] = _json(result.pop("genres_json", None), [])
     result["external_ratings"] = _json(result.pop("external_ratings_json", None), {})
+    result["source_ref"] = _json(result.pop("source_ref_json", None), None)
     return result
 
 
@@ -212,7 +213,7 @@ class CineCatalogService:
                 prior = merged[index]
                 merged[index] = {**row, **prior,
                                  **{name: prior.get(name) or row.get(name) for name in (
-                                     "tmdb_id", "imdb_id", "douban_id", "original_title", "poster_url")
+                                     "tmdb_id", "imdb_id", "douban_id", "original_title", "poster_url", "source_ref")
                                      if prior.get(name) or row.get(name)},
                                  "external_ratings": {**row["external_ratings"], **prior.get("external_ratings", {})},
                                  "genres": prior.get("genres") or row.get("genres", [])}
@@ -262,15 +263,17 @@ class CineCatalogService:
             poster_url = poster_url or existing.get("poster_url")
             genres = genres if genres is not None else existing.get("genres", [])
         with closing(self.db.connect()) as conn, conn:
-            conn.execute("""INSERT INTO media_items(media_key,tmdb_id,imdb_id,douban_id,media_type,title,original_title,year,poster_url,genres_json,external_ratings_json,watch_status)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(media_key) DO UPDATE SET
+            conn.execute("""INSERT INTO media_items(media_key,tmdb_id,imdb_id,douban_id,media_type,title,original_title,year,poster_url,genres_json,external_ratings_json,watch_status,source_ref_json)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(media_key) DO UPDATE SET
               tmdb_id=excluded.tmdb_id,imdb_id=excluded.imdb_id,douban_id=excluded.douban_id,media_type=excluded.media_type,title=excluded.title,
               original_title=COALESCE(excluded.original_title,media_items.original_title),year=COALESCE(excluded.year,media_items.year),
               poster_url=COALESCE(excluded.poster_url,media_items.poster_url),genres_json=excluded.genres_json,external_ratings_json=excluded.external_ratings_json,
-              watch_status=excluded.watch_status,updated_at=CURRENT_TIMESTAMP""",
+              watch_status=excluded.watch_status,source_ref_json=COALESCE(excluded.source_ref_json,media_items.source_ref_json),
+              updated_at=CURRENT_TIMESTAMP""",
                 (media_ref.media_key, media_ref.tmdb_id, media_ref.imdb_id, media_ref.douban_id, media_ref.media_type,
                  media_ref.title, media_ref.original_title, media_ref.year, poster_url,
-                 json.dumps(genres or [], ensure_ascii=False), json.dumps(ratings, ensure_ascii=False), watch_status))
+                 json.dumps(genres or [], ensure_ascii=False), json.dumps(ratings, ensure_ascii=False), watch_status,
+                 media_ref.source_ref.model_dump_json() if media_ref.source_ref is not None else None))
             return _item(conn.execute("SELECT * FROM media_items WHERE media_key=?", (key,)).fetchone())
 
     def get_media(self, media_key: str) -> dict | None:

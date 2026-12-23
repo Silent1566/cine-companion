@@ -454,3 +454,94 @@ def test_cine_rest_filters_unknown_personas_and_invalid_requests(tmp_path):
         assert client.get("/api/v1/cine/media/missing").status_code == 404
         assert client.get("/api/v1/cine/ratings", params={"media_key": FILM.media_key}).json() == []
         assert application.state.cine_catalog.list_media() == []
+        assert client.post("/api/v1/cine/recommend", json={
+            "persona_id": PERSONA, "mood_prompt": "mystery", "limit": 6}).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_source_ref_persists_through_media_search_and_three_way_rating(tmp_path):
+    source_ref = {"site_key": "webhtv-local", "vod_id": "series-42"}
+    app = create_app(Settings(data_dir=tmp_path, api_token="token"))
+    app.state.cine_catalog = CineCatalogService(app.state.db, Results(FILM.model_dump()))
+    app.state.cine_recommender = CineRecommender(
+        app.state.db, app.state.memory_store, app.state.cine_catalog, FakeRatingLLM())
+    headers = {"Authorization": "Bearer token"}
+    url = "/api/v1/cine/media/tmdb:movie:278"
+    with TestClient(app) as client:
+        saved = client.put(url, headers=headers, json={
+            **FILM.model_dump(), "watch_status": "watchlist", "source_ref": source_ref})
+        assert saved.status_code == 200 and saved.json()["source_ref"] == source_ref
+        assert client.get(url, headers=headers).json()["source_ref"] == source_ref
+        updated = client.put(url, headers=headers, json={
+            **FILM.model_dump(exclude={"source_ref"}), "watch_status": "watching"})
+        assert updated.status_code == 200 and updated.json()["source_ref"] == source_ref
+        assert client.get("/api/v1/cine/search", params={"q": FILM.title},
+                          headers=headers).json()[0]["source_ref"] == source_ref
+        rating = client.post("/api/v1/cine/ratings", headers=headers, json={
+            "persona_id": PERSONA, "media_ref": FILM.model_dump() | {"source_ref": source_ref},
+            "user_score": 8.5})
+        assert rating.status_code == 200 and rating.json()["media_ref"]["source_ref"] == source_ref
+        ratings = client.get("/api/v1/cine/ratings", params={"persona_id": PERSONA},
+                             headers=headers)
+        assert ratings.status_code == 200 and ratings.json()[0]["media_ref"]["source_ref"] == source_ref
+        media = client.get("/api/v1/cine/media", headers=headers).json()[0]
+        assert media["source_ref"] == source_ref
+        assert "source_ref_json" not in media
+        local = await CineCatalogService(app.state.db).search(FILM.title)
+        assert local[0]["source_ref"] == source_ref
+        replacement = {"site_key": "webhtv-android", "vod_id": "new-vod"}
+        rewritten = client.put(url, headers=headers, json={
+            **FILM.model_dump(), "watch_status": "watching", "source_ref": replacement})
+        assert rewritten.json()["source_ref"] == replacement
+        assert client.get(url, headers=headers).json()["source_ref"] == replacement
+        preserved_rating = client.post("/api/v1/cine/ratings", headers=headers, json={
+            "persona_id": PERSONA, "media_ref": FILM.model_dump(exclude={"source_ref"}),
+            "user_score": 9})
+        assert preserved_rating.json()["media_ref"]["source_ref"] == replacement
+        assert client.get("/api/v1/cine/ratings", headers=headers).json()[0]["media_ref"]["source_ref"] == replacement
+        new_rating = client.post("/api/v1/cine/ratings", headers=headers, json={
+            "persona_id": PERSONA, "media_ref": SHOW.model_dump() | {"source_ref": source_ref},
+            "user_score": 8})
+        assert new_rating.json()["media_ref"]["source_ref"] == source_ref
+        assert client.get("/api/v1/cine/media/" + SHOW.media_key, headers=headers).json()["source_ref"] == source_ref
+    reopened = CineCatalogService(Database(tmp_path / "cine.db"))
+    assert reopened.get_media(FILM.media_key)["source_ref"] == replacement
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("requested,expected", [(-3, 1), (0, 1), (1, 1), (5, 5), (6, 5), (99, 5)])
+@pytest.mark.parametrize("malformed", [False, True])
+async def test_recommendation_limit_is_capped_to_five_cards(db, requested, expected, malformed):
+    candidates = [{"media_key": f"tmdb:movie:{i}", "media_type": "movie",
+                   "title": f"Movie {i}", "year": 2000 + i} for i in range(6)]
+    reply = json.dumps({"recommendations": [{"media_key": item["media_key"]} for item in candidates]})
+    llm = Chat("not JSON" if malformed else reply)
+    catalog = CineCatalogService(db, Results(*candidates))
+    recommender = CineRecommender(db, MemoryStore(db), catalog, llm)
+    cards = await recommender.recommend(PERSONA, "mystery", limit=requested)
+    assert len(cards) == expected
+    assert json.loads(llm.requests[0][2].split("\n")[-1])["limit"] == expected
+
+
+def test_source_ref_migration_upgrades_existing_catalog_and_is_idempotent(tmp_path):
+    from contextlib import closing
+    from app.db.database import MIGRATIONS
+
+    database = Database(tmp_path / "legacy.db")
+    with closing(database.connect()) as conn, conn:
+        conn.executescript((MIGRATIONS / "001_initial.sql").read_text(encoding="utf-8"))
+        conn.execute("CREATE TABLE schema_migrations (version TEXT PRIMARY KEY NOT NULL)")
+        conn.execute("INSERT INTO schema_migrations(version) VALUES (?)", ("001_initial.sql",))
+        conn.execute("INSERT INTO media_items(media_key, media_type, title, year, watch_status) "
+                     "VALUES (?, ?, ?, ?, ?)", (FILM.media_key, "movie", FILM.title, FILM.year, "watching"))
+    database.initialize()
+    catalog = CineCatalogService(database)
+    assert catalog.get_media(FILM.media_key)["source_ref"] is None
+    assert catalog.get_media(FILM.media_key)["watch_status"] == "watching"
+    linked = MediaRef(**FILM.model_dump(exclude={"source_ref"}),
+                      source_ref={"site_key": "legacy-site", "vod_id": "42"})
+    catalog.upsert_media_status(linked, "watching")
+    database.initialize()
+    assert catalog.get_media(FILM.media_key)["source_ref"] == {"site_key": "legacy-site", "vod_id": "42"}
+    with closing(database.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == len(list(MIGRATIONS.glob("*.sql")))
