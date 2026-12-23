@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 
@@ -98,6 +99,35 @@ def test_fts_accepts_punctuation_and_long_queries(store: MemoryStore) -> None:
     assert store.list_memories(PERSONA, query='!{}^"*-?') == []
 
 
+def test_deleting_intermediate_replacement_preserves_all_predecessors(store: MemoryStore) -> None:
+    first = store.add_memory(PERSONA, "fact", "old")
+    other = store.add_memory(PERSONA, "fact", "older")
+    middle = store.add_memory(PERSONA, "fact", "middle")
+    last = store.add_memory(PERSONA, "fact", "current")
+    for memory in (first, other):
+        store.supersede(memory["id"], middle["id"])
+    store.supersede(middle["id"], last["id"])
+
+    assert store.delete_memory(middle["id"])
+    for memory in (first, other):
+        assert store.get_memory(memory["id"])["superseded_by"] == last["id"]
+    assert store.list_memories(PERSONA) == [last]
+    assert not store.list_memories(PERSONA, query="middle", include_superseded=True)
+    assert [m["id"] for m in store.recall(PERSONA, "old")] == [last["id"]]
+
+
+def test_deleting_terminal_replacement_restores_only_direct_predecessor(store: MemoryStore) -> None:
+    first = store.add_memory(PERSONA, "fact", "old")
+    middle = store.add_memory(PERSONA, "fact", "middle")
+    last = store.add_memory(PERSONA, "fact", "current")
+    store.supersede(first["id"], middle["id"])
+    store.supersede(middle["id"], last["id"])
+    assert store.delete_memory(last["id"])
+    assert store.list_memories(PERSONA) == [middle]
+    assert store.get_memory(first["id"])["superseded_by"] == middle["id"]
+    assert store.list_memories(PERSONA, query="middle") == [middle]
+
+
 def test_hybrid_recall_uses_each_signal_and_only_tracks_returned_memories(store: MemoryStore) -> None:
     keyword = store.add_memory(PERSONA, "prediction", "剧中管家的真凶线索", embedding=[0.0, 1.0])
     vector = store.add_memory(PERSONA, "fact", "书桌上的纸条", embedding=[0.2, 0.0])
@@ -119,6 +149,107 @@ def test_hybrid_recall_uses_each_signal_and_only_tracks_returned_memories(store:
     assert {m["id"] for m in store.list_memories(PERSONA, include_superseded=True)} == {
         keyword["id"], vector["id"], media["id"], old["id"],
     }
+
+
+@pytest.mark.parametrize("mutation", ["delete", "supersede"])
+def test_recall_revalidates_candidates_before_writing_counters(
+    store: MemoryStore, mutation: str,
+) -> None:
+    selected = store.add_memory(PERSONA, "fact", "needle")
+    fallback = store.add_memory(PERSONA, "fact", "replacement")
+    writes = []
+
+    def before_write(sql: str) -> None:
+        # Commit on a separate connection precisely at the reader/writer handoff.
+        if not writes and sql.startswith("BEGIN"):
+            if mutation == "delete":
+                store.delete_memory(selected["id"])
+            else:
+                store.supersede(selected["id"], fallback["id"])
+            writes.append(sql)
+
+    class RacingDatabase(Database):
+        def connect(self):
+            conn = super().connect()
+            conn.set_trace_callback(before_write)
+            return conn
+
+    reader = MemoryStore(RacingDatabase(store.db.db_path))
+    hits = reader.recall(PERSONA, "needle", limit=1)
+    assert writes
+    assert [hit["id"] for hit in hits] == [fallback["id"]]
+    assert store.get_memory(fallback["id"])["recall_count"] == 1
+    if mutation == "supersede":
+        assert store.get_memory(selected["id"])["recall_count"] == 0
+    else:
+        assert store.get_memory(selected["id"]) is None
+
+
+def test_inactive_fts_hit_does_not_dilute_active_keyword_score(store: MemoryStore) -> None:
+    # The rare term has a high BM25 score, but it occurs only in obsolete text.
+    active = store.add_memory(PERSONA, "fact", "paper", importance=1)
+    obsolete = store.add_memory(PERSONA, "fact", "paper saffron")
+    distractor = store.add_memory(PERSONA, "fact", "unrelated", importance=5)
+    store.supersede(obsolete["id"], distractor["id"])
+    assert store.recall(PERSONA, "paper saffron", limit=1)[0]["id"] == active["id"]
+    assert store.get_memory(obsolete["id"])["recall_count"] == 0
+
+
+def test_large_recall_bounds_rows_and_skips_vector_decoding_without_query(
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Use one transaction for 20,000 real memories and FTS rows, not 20,000 commits.
+    with closing(store.db.connect()) as conn, conn:
+        conn.execute(
+            """WITH RECURSIVE seq(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < 20000
+            )
+            INSERT INTO memories(id, persona_id, kind, summary, media_ref_key, importance, embedding_json)
+            SELECT CAST(n AS TEXT), ?, 'fact',
+                   CASE WHEN n = 1 THEN 'needle' WHEN n % 10 = 0 THEN 'crowd' ELSE 'other' END,
+                   CASE WHEN n = 2 THEN 'movie' END,
+                   CASE WHEN n IN (1, 2, 20000) THEN 1 WHEN n = 3 THEN 5 ELSE 3 END,
+                   CASE WHEN n = 20000 THEN '[1,0]' ELSE '[0,1]' END
+            FROM seq""", (PERSONA,),
+        )
+        conn.execute(
+            """INSERT INTO memories_fts(memory_id, persona_id, summary, detail, search_tokens)
+            SELECT id, persona_id, summary, detail, search_tokens FROM memories"""
+        )
+
+    # Count actual SQLite rows crossing into Python instead of timing a shared CI host.
+    rows = decodes = 0
+    loads = json.loads
+
+    def count_loads(*args, **kwargs):
+        nonlocal decodes
+        decodes += 1
+        return loads(*args, **kwargs)
+
+    def count_rows(cursor, row):
+        nonlocal rows
+        rows += 1
+        return sqlite3.Row(cursor, row)
+
+    class CountingDatabase(Database):
+        def connect(self):
+            conn = super().connect()
+            conn.row_factory = count_rows
+            return conn
+
+    reader = MemoryStore(CountingDatabase(store.db.db_path))
+    monkeypatch.setattr(json, "loads", count_loads)
+    for query, key, expected in [("needle", None, "1"), ("crowd", "movie", "2"), ("", None, "3")]:
+        rows = 0
+        hits = reader.recall(PERSONA, query, media_ref_key=key)
+        assert len(hits) == 8 and hits[0]["id"] == expected
+        assert rows <= 256
+        assert decodes == 0
+
+    rows = 0
+    hits = reader.recall(PERSONA, "", query_embedding=[1, 0])
+    assert hits[0]["id"] == "20000"
+    assert rows <= 256 and 0 < decodes <= 256
 
 
 def test_recall_breaks_ties_by_recency_and_importance(store: MemoryStore) -> None:
@@ -158,14 +289,20 @@ def test_bond_thresholds_milestones_and_active_memory_count(store: MemoryStore) 
     remember_until(15)
     state = bond.evaluate(PERSONA)
     assert state["bond_stage"] == "watch_buddy"
-    assert [m["code"] for m in state["newly_unlocked"]] == ["three_titles_buddy"]
-    state = bond.record_watch_progress(PERSONA, completed_delta=10)
-    assert state["bond_stage"] == "watch_buddy"
-    assert {m["code"] for m in state["newly_unlocked"]} == {"first_watch_complete", "ten_titles_friend"}
+    assert state["newly_unlocked"] == []
     remember_until(50)
-    assert bond.evaluate(PERSONA)["bond_stage"] == "close_friend"
+    state = bond.record_watch_progress(PERSONA, added_minutes=420)
+    assert state["bond_stage"] == "close_friend"
+    assert [m["code"] for m in state["milestones"]] == ["first_memory"]
+    state = bond.record_watch_progress(PERSONA, completed_delta=2)
+    assert [m["code"] for m in state["newly_unlocked"]] == ["first_watch_complete"]
+    state = bond.record_watch_progress(PERSONA, completed_delta=1)
+    assert [m["code"] for m in state["newly_unlocked"]] == ["three_titles_buddy"]
+    assert bond.record_watch_progress(PERSONA, completed_delta=6)["newly_unlocked"] == []
+    state = bond.record_watch_progress(PERSONA, completed_delta=1)
+    assert [m["code"] for m in state["newly_unlocked"]] == ["ten_titles_friend"]
     remember_until(119)
-    assert bond.record_watch_progress(PERSONA, added_minutes=1320)["bond_stage"] == "close_friend"
+    assert bond.record_watch_progress(PERSONA, added_minutes=900)["bond_stage"] == "close_friend"
     remember_until(120)
     assert bond.evaluate(PERSONA)["bond_stage"] == "soulmate_critic"
     assert bond.evaluate(PERSONA)["newly_unlocked"] == []
@@ -179,9 +316,13 @@ def test_bond_thresholds_milestones_and_active_memory_count(store: MemoryStore) 
 
 
 def test_title_milestones_can_unlock_before_the_relationship_stage(store: MemoryStore) -> None:
-    state = BondEngine(store.db).record_watch_progress(PERSONA, completed_delta=3)
+    bond = BondEngine(store.db)
+    state = bond.record_watch_progress(PERSONA, completed_delta=3)
     assert state["bond_stage"] == "acquaintance"
     assert {m["code"] for m in state["newly_unlocked"]} == {"first_watch_complete", "three_titles_buddy"}
+    state = bond.record_watch_progress(PERSONA, completed_delta=7)
+    assert state["bond_stage"] == "acquaintance"
+    assert [m["code"] for m in state["newly_unlocked"]] == ["ten_titles_friend"]
 
 
 def test_persona_crud_and_index_cleanup(client: TestClient) -> None:
@@ -299,6 +440,47 @@ class ScriptedLLM:
         return None
 
 
+@pytest.mark.parametrize("invalid", [
+    {"memories": [{"summary": None}]},
+    {"taste_traits": [{"category": "unknown", "label": "bad"}]},
+])
+async def test_invalid_extraction_stays_pending_until_explicit_noop(
+    store: MemoryStore, invalid: dict,
+) -> None:
+    store.append_message(PERSONA, "s", "user", "记得片尾吗？")
+    llm = ScriptedLLM(json.dumps(invalid))
+    worker = MemoryConsolidator(store.db, store, BondEngine(store.db), llm)
+    assert (await worker.consolidate_messages(PERSONA, "s"))["added_count"] == 0
+    assert len(store.list_messages(PERSONA, "s", unconsolidated_only=True)) == 1
+    llm.reply = json.dumps({"memories": [], "taste_traits": [], "supersede_ids": []})
+    assert (await worker.consolidate_messages(PERSONA, "s"))["added_count"] == 0
+    assert not store.list_messages(PERSONA, "s", unconsolidated_only=True)
+    assert not store.list_memories(PERSONA) and not store.list_taste_traits(PERSONA)
+
+
+async def test_correction_targets_do_not_shift_when_first_record_is_invalid(store: MemoryStore) -> None:
+    old = store.add_memory(PERSONA, "fact", "原始线索")
+    left = store.add_memory(PERSONA, "fact", "老片名")
+    right = store.add_memory(PERSONA, "fact", "旧导演")
+    store.append_message(PERSONA, "s", "user", "片名和导演都记错了")
+    llm = ScriptedLLM(json.dumps({
+        "supersede_ids": [old["id"]],
+        "memories": [
+            {"summary": None},
+            {"summary": "不相关的观影记录"},
+            {"summary": "新片名", "supersedes": [left["id"]]},
+            {"summary": "新导演", "supersede_ids": [right["id"], right["id"], "missing"]},
+        ],
+    }))
+    worker = MemoryConsolidator(store.db, store, BondEngine(store.db), llm)
+    result = await worker.consolidate_messages(PERSONA, "s")
+    assert store.get_memory(old["id"])["superseded_by"] is None
+    assert (result["added_count"], result["superseded_count"]) == (3, 2)
+    active = {m["summary"]: m["id"] for m in store.list_memories(PERSONA)}
+    assert store.get_memory(left["id"])["superseded_by"] == active["新片名"]
+    assert store.get_memory(right["id"])["superseded_by"] == active["新导演"]
+
+
 async def test_consolidation_validates_model_edits_and_keeps_personas_isolated(client: TestClient) -> None:
     app = client.app
     store = app.state.memory_store
@@ -312,8 +494,8 @@ async def test_consolidation_validates_model_edits_and_keeps_personas_isolated(c
     store.append_message(other, "s", "user", "别的角色的消息")
     payload = {
         "memories": [
-            {"kind": "not-a-kind", "summary": "无效"},
             {"kind": "fact", "summary": "新线索", "importance": 4},
+            {"kind": "not-a-kind", "summary": "无效"},
             {"kind": "fact", "summary": "无效重要度", "importance": 9},
         ],
         "taste_traits": [

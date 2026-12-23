@@ -35,10 +35,10 @@ def _json_value(value: Any, default: Any = None) -> Any:
         return default if default is not None else value
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _row_to_dict(row: sqlite3.Row, *, include_embedding: bool = True) -> dict[str, Any]:
     result = dict(row)
-    if "embedding_json" in result:
-        result["embedding"] = _json_value(result.pop("embedding_json"), None)
+    vector = result.pop("embedding_json", None)
+    result["embedding"] = _json_value(vector) if include_embedding else None
     return result
 
 
@@ -78,6 +78,51 @@ def _cosine(left: list[float] | None, right: list[float] | None) -> float:
     if left_norm == 0 or right_norm == 0:
         return 0.0
     return max(0.0, min(1.0, (dot / (left_norm * right_norm) + 1.0) / 2.0))
+
+
+def _recall_candidates(
+    conn: sqlite3.Connection, persona_id: str, match_query: str, media_ref_key: str | None,
+    with_vectors: bool, limit: int,
+) -> tuple[dict[str, sqlite3.Row], dict[str, float]]:
+    """Merge bounded, independently selected pools so older exact hits stay eligible."""
+    columns = "m.id, m.created_at, m.importance, m.media_ref_key"
+    if with_vectors:
+        columns += ", m.embedding_json"
+    active = "m.persona_id = ? AND m.superseded_by IS NULL"
+    base = f"SELECT {columns} FROM memories AS m WHERE {active}"
+    priority = " ORDER BY m.importance DESC, m.created_at DESC, m.rowid DESC LIMIT ?"
+    candidates = {
+        row["id"]: row for row in conn.execute(base + priority, (persona_id, max(48, limit * 6)))
+    }
+    if media_ref_key:
+        matches = conn.execute(
+            base + " AND m.media_ref_key = ?" + priority,
+            (persona_id, media_ref_key, max(32, limit * 4)),
+        )
+        candidates.update((row["id"], row) for row in matches)
+    if with_vectors:
+        recent = conn.execute(
+            base + " AND m.embedding_json IS NOT NULL ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
+            (persona_id, max(64, limit * 8)),
+        )
+        candidates.update((row["id"], row) for row in recent)
+
+    keyword_scores = {}
+    if match_query:
+        hits = conn.execute(
+            f"""SELECT {columns}, bm25(memories_fts) AS score FROM memories_fts
+            JOIN memories AS m ON m.id = memories_fts.memory_id
+            WHERE memories_fts MATCH ? AND {active}
+            ORDER BY score LIMIT ?""",
+            (match_query, persona_id, max(64, limit * 8)),
+        )
+        for row in hits:
+            candidates[row["id"]] = row
+            keyword_scores[row["id"]] = -row["score"]
+        maximum = max(keyword_scores.values(), default=0.0)
+        if maximum:
+            keyword_scores = {key: value / maximum for key, value in keyword_scores.items()}
+    return candidates, keyword_scores
 
 
 class MemoryStore:
@@ -187,10 +232,20 @@ class MemoryStore:
         return _row_to_dict(row)
 
     def delete_memory(self, memory_id: str) -> bool:
+        """Bypass intermediate replacements; deleting a terminal one restores its direct predecessors."""
         with closing(self.db.connect()) as conn, conn:
-            exists = conn.execute("SELECT 1 FROM memories WHERE id = ?", (memory_id,)).fetchone()
-            if exists is None:
+            conn.execute("BEGIN IMMEDIATE")
+            target = conn.execute(
+                "SELECT superseded_by FROM memories WHERE id = ?", (memory_id,),
+            ).fetchone()
+            if target is None:
                 return False
+            if target["superseded_by"] is not None:
+                conn.execute(
+                    "UPDATE memories SET superseded_by = ? WHERE superseded_by = ?",
+                    (target["superseded_by"], memory_id),
+                )
+            # Otherwise ON DELETE SET NULL intentionally restores direct predecessors.
             conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         return True
@@ -216,26 +271,12 @@ class MemoryStore:
         limit = max(1, min(int(limit), 100))
         match_query = build_fts_match_query(query or "")
         with closing(self.db.connect()) as conn, conn:
-            rows = conn.execute(
-                "SELECT * FROM memories WHERE persona_id = ? AND superseded_by IS NULL",
-                (persona_id,),
-            ).fetchall()
-            keyword_scores: dict[str, float] = {}
-            if match_query:
-                try:
-                    fts_rows = conn.execute(
-                        "SELECT memory_id, bm25(memories_fts) AS rank FROM memories_fts WHERE memories_fts MATCH ? AND persona_id = ?",
-                        (match_query, persona_id),
-                    ).fetchall()
-                except sqlite3.OperationalError:
-                    fts_rows = []
-                raw = {row["memory_id"]: max(0.0, -float(row["rank"])) for row in fts_rows}
-                maximum = max(raw.values(), default=0.0)
-                if maximum:
-                    keyword_scores = {key: value / maximum for key, value in raw.items()}
+            candidates, keyword_scores = _recall_candidates(
+                conn, persona_id, match_query, media_ref_key, query_embedding is not None, limit,
+            )
             scored: list[tuple[float, sqlite3.Row]] = []
-            for row in rows:
-                embedding = _json_value(row["embedding_json"], None)
+            for row in candidates.values():
+                embedding = _json_value(row["embedding_json"]) if query_embedding is not None else None
                 keyword = keyword_scores.get(row["id"], 0.0)
                 vector = _cosine(query_embedding, embedding)
                 recency = _recency(row["created_at"])
@@ -244,17 +285,21 @@ class MemoryStore:
                 score = keyword * 4.0 + vector * 3.0 + recency * 0.75 + importance * 0.8 + media_boost * 5.0
                 scored.append((score, row))
             scored.sort(key=lambda item: (item[0], item[1]["created_at"], item[1]["id"]), reverse=True)
-            chosen = [row for _, row in scored[:limit]]
+            # Scoring reads need no write lock. Revalidate each candidate after
+            # taking it, falling back to the next hit if a concurrent edit won.
+            conn.execute("BEGIN IMMEDIATE")
             now = _now_iso()
-            for row in chosen:
-                conn.execute(
-                    "UPDATE memories SET last_recalled_at = ?, recall_count = recall_count + 1 WHERE id = ?",
-                    (now, row["id"]),
-                )
             results = []
-            for row in chosen:
-                updated = conn.execute("SELECT * FROM memories WHERE id = ?", (row["id"],)).fetchone()
-                results.append(_row_to_dict(updated))
+            for _, row in scored:
+                updated = conn.execute(
+                    """UPDATE memories SET last_recalled_at = ?, recall_count = recall_count + 1
+                    WHERE id = ? AND persona_id = ? AND superseded_by IS NULL RETURNING *""",
+                    (now, row["id"], persona_id),
+                ).fetchone()
+                if updated is not None:
+                    results.append(_row_to_dict(updated, include_embedding=query_embedding is not None))
+                    if len(results) == limit:
+                        break
         return results
 
     def append_message(
@@ -324,7 +369,7 @@ class MemoryStore:
 
     def apply_consolidation(
         self, persona_id: str, session_id: str, message_ids: list[str],
-        memories: list[dict], traits: list[dict], supersede_ids: set[str],
+        memories: list[tuple[dict, set[str]]], traits: list[dict],
     ) -> int | None:
         """Apply one snapshot atomically; None means another worker claimed it first."""
         if not message_ids:
@@ -342,18 +387,15 @@ class MemoryStore:
             if claimed.rowcount != len(message_ids):
                 conn.rollback()
                 return None
-            added = [
-                self._insert_memory(conn, persona_id, source_session_id=session_id, **item)
-                for item in memories
-            ]
             superseded = 0
-            if added and supersede_ids:
-                # The model returns a flat list of ids, not one list per correction.
-                superseded = conn.executemany(
-                    """UPDATE memories SET superseded_by = ?
-                    WHERE persona_id = ? AND id = ? AND superseded_by IS NULL""",
-                    [(added[0]["id"], persona_id, old_id) for old_id in supersede_ids],
-                ).rowcount
+            for item, targets in memories:
+                added = self._insert_memory(conn, persona_id, source_session_id=session_id, **item)
+                if targets:
+                    superseded += conn.executemany(
+                        """UPDATE memories SET superseded_by = ?
+                        WHERE persona_id = ? AND id = ? AND superseded_by IS NULL""",
+                        [(added["id"], persona_id, old_id) for old_id in targets],
+                    ).rowcount
             for trait in traits:
                 self._upsert_trait(conn, persona_id, **trait)
             return superseded

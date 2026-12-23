@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import sqlite3
 import uuid
 from contextlib import closing
 from typing import Any
 
 from app.db.database import Database
 
-_STAGE_ORDER = {"acquaintance": 0, "watch_buddy": 1, "close_friend": 2, "soulmate_critic": 3}
 _MILESTONES = (
-    ("first_memory", "第一条共同记忆", "沉淀了第一条长期记忆", lambda memories, titles, stage: memories >= 1),
-    ("first_watch_complete", "第一次看完作品", "一起完成了第一部作品", lambda memories, titles, stage: titles >= 1),
-    ("three_titles_buddy", "三部固定搭子", "共同看完三部作品，成为固定搭子", lambda memories, titles, stage: _STAGE_ORDER[stage] >= 1 or titles >= 3),
-    ("ten_titles_friend", "十部默契老友", "共同看完十部作品，默契成为老友", lambda memories, titles, stage: _STAGE_ORDER[stage] >= 2 or titles >= 10),
+    ("first_memory", "第一条共同记忆", "沉淀了第一条长期记忆", 1, 0),
+    ("first_watch_complete", "第一次看完作品", "一起完成了第一部作品", 0, 1),
+    ("three_titles_buddy", "三部固定搭子", "共同看完三部作品", 0, 3),
+    ("ten_titles_friend", "十部默契老友", "共同看完十部作品", 0, 10),
 )
 
 
@@ -65,8 +63,8 @@ class BondEngine:
                 "SELECT code FROM bond_milestones WHERE persona_id = ?", (persona_id,),
             )}
             newly_unlocked: list[dict[str, Any]] = []
-            for code, title, description, predicate in _MILESTONES:
-                if code in previous_codes or not predicate(active_memory_count, titles, stage):
+            for code, title, description, min_memories, min_titles in _MILESTONES:
+                if code in previous_codes or active_memory_count < min_memories or titles < min_titles:
                     continue
                 milestone_id = str(uuid.uuid4())
                 conn.execute(
