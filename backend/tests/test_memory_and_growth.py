@@ -671,3 +671,18 @@ def test_diaries_only_accept_watch_sessions_owned_by_the_persona(client: TestCli
     diary = client.post(path, json={"title": "另一场放映"}).json()
     assert client.patch(f"{API}/diaries/{diary['id']}", json=link).status_code == 422
     assert client.get(path).json() == [diary]
+
+def test_tokenizer_folds_latin_diacritics_without_breaking_cjk() -> None:
+    assert build_search_tokens("Amélie Café") == "amelie cafe"
+    assert build_search_tokens("が") == "が"
+    assert build_search_tokens("한글") == "한글"
+
+
+def test_historical_search_matches_accented_latin_consistently(store: MemoryStore) -> None:
+    first = store.add_memory(PERSONA, "episodic", "Amélie", "第一遍观影")
+    second = store.add_memory(PERSONA, "episodic", "Amélie", "二刷笔记")
+    store.supersede(first["id"], second["id"])
+    active = store.list_memories(PERSONA, query="amelie", include_superseded=False)
+    history = store.list_memories(PERSONA, query="amelie", include_superseded=True)
+    assert [m["id"] for m in active] == [second["id"]]
+    assert {m["id"] for m in history} == {first["id"], second["id"]}
