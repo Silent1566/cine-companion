@@ -142,9 +142,25 @@ def _recall_candidates(
 class MemoryStore:
     def __init__(self, db: Database) -> None:
         self.db = db
-        # Older stores indexed inactive documents, changing BM25 document frequencies.
         with closing(db.connect()) as conn, conn:
-            if conn.execute("SELECT 1 FROM memories WHERE superseded_by IS NOT NULL LIMIT 1").fetchone():
+            # Claim this Python data migration in the same transaction as both indexes.
+            migration = conn.execute(
+                "INSERT INTO schema_migrations(version) VALUES ('memory_search_tokens_v2') "
+                "ON CONFLICT(version) DO NOTHING"
+            )
+            if migration.rowcount:
+                conn.create_function("memory_tokens", 1, build_search_tokens)
+                conn.execute(
+                    "UPDATE memories SET search_tokens = memory_tokens(summary || ' ' || detail)"
+                )
+                conn.execute("DELETE FROM memories_fts")
+                conn.execute(
+                    """INSERT INTO memories_fts(memory_id, persona_id, summary, detail, search_tokens)
+                    SELECT id, persona_id, summary, detail, search_tokens
+                    FROM memories WHERE superseded_by IS NULL"""
+                )
+            # Older writers may still leave inactive documents affecting BM25 scores.
+            elif conn.execute("SELECT 1 FROM memories WHERE superseded_by IS NOT NULL LIMIT 1").fetchone():
                 conn.execute(
                     """DELETE FROM memories_fts WHERE memory_id IN (
                         SELECT id FROM memories WHERE superseded_by IS NOT NULL

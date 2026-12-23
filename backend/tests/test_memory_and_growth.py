@@ -143,6 +143,31 @@ def test_reopening_store_removes_legacy_superseded_fts_entries(store: MemoryStor
     assert reopened.list_memories(PERSONA, query="before", include_superseded=True)[0]["id"] == obsolete["id"]
 
 
+def test_reopening_legacy_store_backfills_active_and_historical_search(tmp_path: Path) -> None:
+    db = Database(tmp_path / "legacy.db")
+    db.initialize()
+    # Both records predate diacritic folding. Only the replacement belongs in FTS.
+    with closing(db.connect()) as conn, conn:
+        conn.executemany(
+            """INSERT INTO memories(id, persona_id, kind, summary, detail, search_tokens, superseded_by)
+            VALUES (?, ?, 'fact', 'Amélie', 'Straße', 'am lie stra e', ?)""",
+            [("current", PERSONA, None), ("previous", PERSONA, "current")],
+        )
+        conn.execute(
+            """INSERT INTO memories_fts(memory_id, persona_id, summary, detail, search_tokens)
+            SELECT id, persona_id, summary, detail, search_tokens FROM memories WHERE superseded_by IS NULL"""
+        )
+
+    for _ in range(2):
+        reopened = MemoryStore(db)
+        for query in ("amelie", "Amélie", "strasse"):
+            history = reopened.list_memories(PERSONA, query=query, include_superseded=True)
+            assert {row["id"] for row in history} == {"current", "previous"}
+            active = reopened.list_memories(PERSONA, query=query)
+            assert [row["id"] for row in active] == ["current"]
+        assert indexed_ids(reopened) == ["current"]
+
+
 def test_deleting_intermediate_replacement_preserves_all_predecessors(store: MemoryStore) -> None:
     first = store.add_memory(PERSONA, "fact", "old")
     other = store.add_memory(PERSONA, "fact", "older")
