@@ -3,7 +3,10 @@ import logging
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import rest_config
+from app.api import rest_config, rest_memories, rest_personas
+from app.memory.consolidator import MemoryConsolidator
+from app.memory.growth import BondEngine
+from app.memory.store import MemoryStore
 from app.auth import require_auth
 from app.config import Settings
 from app.db.database import Database
@@ -26,7 +29,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     model_router = ModelRouter(db, settings)
     app.state.model_router = model_router
     app.state.llm_client = OpenAICompatClient(model_router)
+    memory_store = MemoryStore(db)
+    bond_engine = BondEngine(db)
+    app.state.memory_store = memory_store
+    app.state.bond_engine = bond_engine
+    app.state.consolidator = MemoryConsolidator(db, memory_store, bond_engine, app.state.llm_client)
     app.include_router(rest_config.router, dependencies=[Depends(require_auth)])
+    app.include_router(rest_personas.router, dependencies=[Depends(require_auth)])
+    app.include_router(rest_memories.router, dependencies=[Depends(require_auth)])
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
