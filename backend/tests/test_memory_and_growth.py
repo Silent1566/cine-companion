@@ -697,6 +697,25 @@ def test_diaries_only_accept_watch_sessions_owned_by_the_persona(client: TestCli
     assert client.patch(f"{API}/diaries/{diary['id']}", json=link).status_code == 422
     assert client.get(path).json() == [diary]
 
+
+def test_append_message_validates_watch_session_ownership(client: TestClient) -> None:
+    store = client.app.state.memory_store
+    with closing(client.app.state.db.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO watch_sessions(id, persona_id, client_type, media_ref_json) VALUES (?, ?, ?, ?)",
+            ("owned-watch", PERSONA, "web_local", "{}"),
+        )
+    other = client.post(f"{API}/personas", json={"name": "Other"}).json()["id"]
+    with closing(client.app.state.db.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO watch_sessions(id, persona_id, client_type, media_ref_json) VALUES (?, ?, ?, ?)",
+            ("other-watch", other, "web_local", "{}"),
+        )
+    assert store.append_message(PERSONA, "s", "user", "ok", watch_session_id="owned-watch")["watch_session_id"] == "owned-watch"
+    for invalid in ("other-watch", "missing-watch"):
+        with pytest.raises(ValueError):
+            store.append_message(PERSONA, "s", "user", "bad", watch_session_id=invalid)
+
 def test_tokenizer_folds_latin_diacritics_without_breaking_cjk() -> None:
     assert build_search_tokens("Amélie Café") == "amelie cafe"
     assert build_search_tokens("が") == "が"

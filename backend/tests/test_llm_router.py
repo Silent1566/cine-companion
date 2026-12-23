@@ -143,6 +143,35 @@ async def test_embed_skips_missing_slot_and_uses_configured_endpoint(router: Mod
         assert await client.embed("电影") == [0.125, -0.75]
 
 
+@pytest.mark.parametrize("payload", ["null", "[]", "{}", "{\"choices\":[]}", "{\"choices\":[null]}", "{\"choices\":[{\"message\":[]}]}", "{\"choices\":[{\"message\":{\"content\":1}}]}"])
+async def test_complete_rejects_malformed_provider_payloads(router: ModelRouter, payload) -> None:
+    router.upsert_slot(SlotConfig("chat", "openai", "http://local/v1", "chat"))
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=payload)))
+    async with http:
+        with pytest.raises(RuntimeError, match="malformed completion payload"):
+            await OpenAICompatClient(router, http).complete("chat", [])
+
+
+@pytest.mark.parametrize("embedding", [None, "bad", [True], ["1"]])
+async def test_embed_rejects_malformed_provider_payloads(router: ModelRouter, embedding) -> None:
+    router.upsert_slot(SlotConfig("embedding", "openai", "http://local/v1", "embed"))
+    payload = {"data": [{"embedding": embedding}]} if embedding is not None else {"data": [{ }]}
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=payload)))
+    async with http:
+        with pytest.raises(RuntimeError, match="malformed embedding payload"):
+            await OpenAICompatClient(router, http).embed("x")
+
+
+@pytest.mark.parametrize("chunk", [{}, {"choices": None}, {"choices": [{"delta": {"content": 1}}]}, {"choices": [{"delta": {"content": []}}]}])
+async def test_stream_rejects_malformed_provider_chunks(router: ModelRouter, chunk) -> None:
+    router.upsert_slot(SlotConfig("chat", "openai", "http://local/v1", "chat"))
+    body = "data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n"
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=body)))
+    async with http:
+        with pytest.raises(RuntimeError, match="malformed stream chunk"):
+            await anext(OpenAICompatClient(router, http).stream("chat", []))
+
+
 @pytest.mark.parametrize("cancel", [False, True], ids=["aclose", "cancel"])
 async def test_stream_releases_response_when_interrupted(router: ModelRouter, cancel: bool) -> None:
     router.upsert_slot(SlotConfig("chat", "ollama", "http://local/v1", "chat"))
@@ -321,7 +350,7 @@ async def test_complete_rejects_non_text_provider_content(router: ModelRouter, b
         200, json={"choices": [{"message": {"content": bad_content}}]},
     ))
     async with httpx.AsyncClient(transport=transport) as http:
-        with pytest.raises(RuntimeError, match="text"):
+        with pytest.raises(RuntimeError, match="malformed completion payload"):
             await OpenAICompatClient(router, http).complete("chat", [])
 
 

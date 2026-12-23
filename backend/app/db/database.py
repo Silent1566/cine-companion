@@ -28,7 +28,10 @@ class Database:
                 "applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
             )
             applied = {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
-            for script in sorted(MIGRATIONS.glob("*.sql")):
+            scripts = sorted(MIGRATIONS.glob("*.sql"))
+            if not scripts:
+                raise RuntimeError("No SQL migration scripts found")
+            for script in scripts:
                 if script.name in applied:
                     continue
                 conn.executescript(script.read_text(encoding="utf-8"))

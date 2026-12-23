@@ -112,7 +112,11 @@ async def test_search_unifies_ids_and_scores_without_resetting_saved_status_or_m
     updated = catalog.upsert_media_status(FILM, "watched", {"imdb": 9.4})
     assert updated["external_ratings"] == {**item["external_ratings"], "imdb": 9.4}
     assert updated["douban_id"] == "1292052"
-    assert await CineCatalogService(db, douban=FakeDouban()).search("肖申克") == [updated]
+    [found] = await CineCatalogService(db, douban=FakeDouban()).search("肖申克")
+    assert {key: value for key, value in found.items() if key != "updated_at"} == {
+        key: value for key, value in updated.items() if key != "updated_at"
+    }
+    assert found["updated_at"] >= updated["updated_at"]
     with pytest.raises(ValueError):
         catalog.upsert_media_status(FILM, "unknown")
 

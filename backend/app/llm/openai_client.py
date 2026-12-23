@@ -1,4 +1,5 @@
 import json
+import math
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, nullcontext
 
@@ -37,9 +38,11 @@ class OpenAICompatClient(LLMClient):
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         result = await self._post(cfg, "/chat/completions", body)
-        content = result["choices"][0]["message"].get("content")
+        choices = result.get("choices") if isinstance(result, dict) else None
+        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
-            raise RuntimeError("Provider returned no text completion")
+            raise RuntimeError("Provider returned malformed completion payload")
         return content
 
     async def embed(self, text: str) -> list[float] | None:
@@ -49,7 +52,14 @@ class OpenAICompatClient(LLMClient):
             return None
         body = {**cfg.options, "model": cfg.model, "input": text}
         result = await self._post(cfg, "/embeddings", body)
-        return [float(value) for value in result["data"][0]["embedding"]]
+        data = result.get("data") if isinstance(result, dict) else None
+        embedding = data[0].get("embedding") if isinstance(data, list) and data and isinstance(data[0], dict) else None
+        if not isinstance(embedding, list) or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+            for value in embedding
+        ):
+            raise RuntimeError("Provider returned malformed embedding payload")
+        return [float(value) for value in embedding]
 
     async def stream(self, slot: str, messages: list[dict]) -> AsyncIterator[str]:
         cfg = self.router.get_slot(slot)
@@ -68,10 +78,19 @@ class OpenAICompatClient(LLMClient):
                 if not data:
                     continue
                 event = json.loads(data)
-                if "error" in event:
+                if isinstance(event, dict) and "error" in event:
                     raise RuntimeError("Provider reported a streaming error")
-                choices = event.get("choices")
-                if choices:
-                    content = (choices[0].get("delta") or {}).get("content")
-                    if content:
-                        yield content
+                choices = event.get("choices") if isinstance(event, dict) else None
+                if not isinstance(choices, list):
+                    raise RuntimeError("Provider returned malformed stream chunk")
+                if not choices:
+                    continue
+                choice = choices[0]
+                delta = choice.get("delta") if isinstance(choice, dict) else None
+                if not isinstance(delta, dict):
+                    raise RuntimeError("Provider returned malformed stream chunk")
+                content = delta.get("content")
+                if content is not None and not isinstance(content, str):
+                    raise RuntimeError("Provider returned malformed stream chunk")
+                if content:
+                    yield content

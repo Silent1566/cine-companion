@@ -28,6 +28,24 @@ def test_database_initializes_all_tables_and_fts(tmp_path: Path) -> None:
         "avatar_assets", "provider_configs",
     }
     assert expected.issubset(names)
+    with closing(db.connect()) as conn:
+        columns = {
+            table: {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for table in ("messages", "memories", "media_items")
+        }
+    assert "consolidated" in columns["messages"]
+    assert "search_tokens" in columns["memories"]
+    assert {"original_title", "source_ref_json"}.issubset(columns["media_items"])
+
+
+def test_database_initialize_rejects_empty_migrations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.db.database as database_module
+
+    empty = tmp_path / "empty-migrations"
+    empty.mkdir()
+    monkeypatch.setattr(database_module, "MIGRATIONS", empty)
+    with pytest.raises(RuntimeError, match="No SQL migration scripts found"):
+        Database(tmp_path / "empty.db").initialize()
 
 
 @pytest.fixture

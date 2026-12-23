@@ -95,13 +95,11 @@ async def synthesize_voice(payload: TTSRequest, request: Request, raw: bool = Fa
             media_type = _AUDIO_MEDIA_TYPES.get(fmt.lower(), "application/octet-stream")
             return Response(content=audio_bytes, media_type=media_type)
         chunks: list[dict] = []
-        raw_parts: list[bytes] = []
         fmt = "mp3"
         async for seq, sentence, audio_bytes, chunk_fmt in (
             request.app.state.voice_service.synthesize_sentences(payload.text, payload.voice)
         ):
             fmt = chunk_fmt
-            raw_parts.append(audio_bytes)
             chunks.append({
                 "seq": seq,
                 "text": sentence,
@@ -112,10 +110,9 @@ async def synthesize_voice(payload: TTSRequest, request: Request, raw: bool = Fa
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    combined = b"".join(raw_parts)
     return {
         "format": fmt,
-        "audio_base64": base64.b64encode(combined).decode("ascii"),
+        "audio_base64": chunks[0]["audio_base64"] if len(chunks) == 1 else None,
         "voice": payload.voice,
         "chunks": chunks,
     }

@@ -217,7 +217,11 @@ def test_rest_voice_and_avatar_endpoints_and_file_auth(tmp_path: Path) -> None:
     body = tts_json.json()
     assert [(c["seq"], c["text"]) for c in body["chunks"]] == [(0, "你好！"), (1, "今晚看什么？"), (2, "片单")]
     assert base64.b64decode(body["chunks"][0]["audio_base64"]) == "v1:你好！".encode("utf-8")
-    assert base64.b64decode(body["audio_base64"]) == "v1:你好！v1:今晚看什么？v1:片单".encode("utf-8")
+    assert body["audio_base64"] is None
+    assert all(base64.b64decode(chunk["audio_base64"]) for chunk in body["chunks"])
+    single = client.post("/api/v1/voice/tts", json={"text": "你好", "voice": "v1"}, headers=auth).json()
+    assert len(single["chunks"]) == 1
+    assert single["audio_base64"] == single["chunks"][0]["audio_base64"]
     tts_raw = client.post("/api/v1/voice/tts?raw=true", json={"text": "你好", "voice": "v1"}, headers=auth)
     assert tts_raw.status_code == 200 and tts_raw.headers["content-type"].startswith("audio/mpeg")
 

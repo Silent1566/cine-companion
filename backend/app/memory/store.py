@@ -364,6 +364,7 @@ class MemoryStore:
     ) -> dict[str, Any]:
         message_id = _new_id()
         with closing(self.db.connect()) as conn, conn:
+            self._check_watch_session(conn, persona_id, watch_session_id)
             conn.execute(
                 "INSERT INTO messages(id, persona_id, session_id, watch_session_id, role, content, emotion, playback_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (message_id, persona_id, session_id, watch_session_id, role, content, emotion, playback_ms),
