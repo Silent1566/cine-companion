@@ -118,6 +118,8 @@ class MemoryConsolidator:
 
         raw_memories = payload.get("memories", [])
         raw_traits = payload.get("taste_traits", [])
+        raw_supersede_ids = payload.get("supersede_ids", [])
+        legacy_ids = {key for key in raw_supersede_ids if isinstance(key, str) and key.strip()}
         traits = [item for _, item in _valid_items(_Trait, raw_traits)]
         active = {row["id"] for row in existing}
         memories = []
@@ -126,11 +128,11 @@ class MemoryConsolidator:
             targets = {ids} if isinstance(ids, str) else set(ids)
             # Legacy corrections refer to slot zero, never the first surviving record.
             if index == 0:
-                targets.update(key for key in payload.get("supersede_ids", []) if isinstance(key, str))
+                targets.update(legacy_ids)
             memories.append((memory, targets & active))
 
-        if (raw_memories or raw_traits) and not (memories or traits):
-            # Only an explicit no-op can acknowledge a batch without valid records.
+        if (raw_memories or raw_traits or raw_supersede_ids) and not (memories or traits):
+            # Even valid IDs cannot correct anything without a replacement.
             return await asyncio.to_thread(self._empty_result, persona_id)
 
         for memory, _ in memories:

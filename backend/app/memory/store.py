@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from app.db.database import Database
 
-from .tokenizer import build_fts_match_query, build_search_tokens
+from .tokenizer import build_fts_match_query, build_search_tokens, search_terms
 
 MemoryKind = Literal["episodic", "preference", "disliked", "fact", "inside_joke", "prediction"]
 TraitCategory = Literal[
@@ -109,16 +109,30 @@ def _recall_candidates(
 
     keyword_scores = {}
     if match_query:
+        fts_limit = max(64, limit * 8)
         hits = conn.execute(
             f"""SELECT {columns}, bm25(memories_fts) AS score FROM memories_fts
             JOIN memories AS m ON m.id = memories_fts.memory_id
             WHERE memories_fts MATCH ? AND {active}
             ORDER BY score LIMIT ?""",
-            (match_query, persona_id, max(64, limit * 8)),
+            (match_query, persona_id, fts_limit),
         )
         for row in hits:
             candidates[row["id"]] = row
             keyword_scores[row["id"]] = -row["score"]
+
+        # The FTS cap limits discovery, not scoring of hits from the other pools.
+        unscored = candidates.keys() - keyword_scores.keys()
+        if len(keyword_scores) == fts_limit and unscored:
+            placeholders = ", ".join("?" for _ in unscored)
+            extra_hits = conn.execute(
+                f"""SELECT memory_id, bm25(memories_fts) FROM memories_fts
+                WHERE memories_fts MATCH ? AND persona_id = ? AND memory_id IN ({placeholders})""",
+                (match_query, persona_id, *unscored),
+            )
+            for memory_id, score in extra_hits:
+                keyword_scores[memory_id] = -score
+
         maximum = max(keyword_scores.values(), default=0.0)
         if maximum:
             keyword_scores = {key: value / maximum for key, value in keyword_scores.items()}
@@ -128,6 +142,14 @@ def _recall_candidates(
 class MemoryStore:
     def __init__(self, db: Database) -> None:
         self.db = db
+        # Older stores indexed inactive documents, changing BM25 document frequencies.
+        with closing(db.connect()) as conn, conn:
+            if conn.execute("SELECT 1 FROM memories WHERE superseded_by IS NOT NULL LIMIT 1").fetchone():
+                conn.execute(
+                    """DELETE FROM memories_fts WHERE memory_id IN (
+                        SELECT id FROM memories WHERE superseded_by IS NOT NULL
+                    )"""
+                )
 
     def get_memory(self, memory_id: str) -> dict[str, Any] | None:
         with closing(self.db.connect()) as conn:
@@ -186,13 +208,22 @@ class MemoryStore:
             params.append(kind)
         order = "m.created_at DESC, m.rowid DESC"
         if query is not None and query.strip():
-            match_query = build_fts_match_query(query)
-            if not match_query:
-                return []
-            where.append(
-                "m.id IN (SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? AND persona_id = ?)"
-            )
-            params.extend([match_query, persona_id])
+            if include_superseded:
+                # Archived records retain their tokens but must not affect FTS document counts.
+                terms = search_terms(query)
+                if not terms:
+                    return []
+                term_match = "instr(' ' || m.search_tokens || ' ', ?) > 0"
+                where.append("(" + " OR ".join([term_match] * len(terms)) + ")")
+                params.extend(f" {term} " for term in terms)
+            else:
+                match_query = build_fts_match_query(query)
+                if not match_query:
+                    return []
+                where.append(
+                    "m.id IN (SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ? AND persona_id = ?)"
+                )
+                params.extend([match_query, persona_id])
         params.append(limit)
         with closing(self.db.connect()) as conn:
             rows = conn.execute(
@@ -226,7 +257,7 @@ class MemoryStore:
                     embedding_json=:embedding_json, source_session_id=:source_session_id
                 WHERE id=:id RETURNING *""", values,
             ).fetchone()
-            if reindex:
+            if reindex and row["superseded_by"] is None:
                 conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
                 self._index_memory(conn, row)
         return _row_to_dict(row)
@@ -245,7 +276,14 @@ class MemoryStore:
                     "UPDATE memories SET superseded_by = ? WHERE superseded_by = ?",
                     (target["superseded_by"], memory_id),
                 )
-            # Otherwise ON DELETE SET NULL intentionally restores direct predecessors.
+            else:
+                # Explicitly restore only direct predecessors, so we can reindex their latest text.
+                restored = conn.execute(
+                    """UPDATE memories SET superseded_by = NULL WHERE superseded_by = ?
+                    RETURNING id, persona_id, summary, detail, search_tokens""", (memory_id,),
+                )
+                for row in restored:
+                    self._index_memory(conn, row)
             conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
             conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         return True
@@ -263,6 +301,7 @@ class MemoryStore:
             # Only an active target can be used, so there is no path back to old_id.
             if not cursor.rowcount:
                 raise ValueError("Expected an active replacement from the same persona")
+            conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (old_id,))
 
     def recall(
         self, persona_id: str, query: str, media_ref_key: str | None = None,
@@ -390,12 +429,15 @@ class MemoryStore:
             superseded = 0
             for item, targets in memories:
                 added = self._insert_memory(conn, persona_id, source_session_id=session_id, **item)
-                if targets:
-                    superseded += conn.executemany(
+                for old_id in targets:
+                    changed = conn.execute(
                         """UPDATE memories SET superseded_by = ?
                         WHERE persona_id = ? AND id = ? AND superseded_by IS NULL""",
-                        [(added["id"], persona_id, old_id) for old_id in targets],
-                    ).rowcount
+                        (added["id"], persona_id, old_id),
+                    )
+                    if changed.rowcount:
+                        conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (old_id,))
+                        superseded += 1
             for trait in traits:
                 self._upsert_trait(conn, persona_id, **trait)
             return superseded

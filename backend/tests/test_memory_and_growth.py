@@ -99,6 +99,50 @@ def test_fts_accepts_punctuation_and_long_queries(store: MemoryStore) -> None:
     assert store.list_memories(PERSONA, query='!{}^"*-?') == []
 
 
+def indexed_ids(store: MemoryStore) -> list[str]:
+    with closing(store.db.connect()) as conn:
+        return [row[0] for row in conn.execute("SELECT memory_id FROM memories_fts")]
+
+
+def test_superseded_alpha_does_not_change_bm25_document_frequency(store: MemoryStore) -> None:
+    alpha = store.add_memory(PERSONA, "fact", "alpha", importance=5)
+    store.add_memory(PERSONA, "fact", "beta", importance=1)
+    gamma = store.add_memory(PERSONA, "fact", "gamma")
+    assert store.recall(PERSONA, "alpha beta", limit=1)[0]["id"] == alpha["id"]
+    duplicate = store.add_memory(PERSONA, "fact", "alpha")
+    store.supersede(duplicate["id"], gamma["id"])
+    assert store.recall(PERSONA, "alpha beta", limit=1)[0]["id"] == alpha["id"]
+    assert duplicate["id"] not in indexed_ids(store)
+
+
+def test_superseded_edit_is_searchable_only_in_history(store: MemoryStore) -> None:
+    old = store.add_memory(PERSONA, "fact", "former")
+    current = store.add_memory(PERSONA, "fact", "current")
+    store.supersede(old["id"], current["id"])
+    edited = store.update_memory(old["id"], summary="改正前的线索", detail="Archived clue")
+    assert indexed_ids(store) == [current["id"]]
+    for query in ("线索", '"ARCHIVED":*'):
+        assert not store.list_memories(PERSONA, query=query)
+        assert store.list_memories(PERSONA, query=query, include_superseded=True) == [edited]
+    assert store.list_memories(PERSONA, query="current", include_superseded=True) == [current]
+    assert not store.list_memories(PERSONA, query="former", include_superseded=True)
+    assert store.delete_memory(current["id"])
+    assert indexed_ids(store) == [old["id"]]
+    assert store.list_memories(PERSONA, query="线索")[0]["id"] == old["id"]
+
+
+def test_reopening_store_removes_legacy_superseded_fts_entries(store: MemoryStore) -> None:
+    obsolete = store.add_memory(PERSONA, "fact", "before")
+    active = store.add_memory(PERSONA, "fact", "after")
+    # Reproduce the previous release: both rows were indexed even after replacement.
+    with closing(store.db.connect()) as conn, conn:
+        conn.execute("UPDATE memories SET superseded_by = ? WHERE id = ?",
+                     (active["id"], obsolete["id"]))
+    reopened = MemoryStore(store.db)
+    assert indexed_ids(reopened) == [active["id"]]
+    assert reopened.list_memories(PERSONA, query="before", include_superseded=True)[0]["id"] == obsolete["id"]
+
+
 def test_deleting_intermediate_replacement_preserves_all_predecessors(store: MemoryStore) -> None:
     first = store.add_memory(PERSONA, "fact", "old")
     other = store.add_memory(PERSONA, "fact", "older")
@@ -122,10 +166,14 @@ def test_deleting_terminal_replacement_restores_only_direct_predecessor(store: M
     last = store.add_memory(PERSONA, "fact", "current")
     store.supersede(first["id"], middle["id"])
     store.supersede(middle["id"], last["id"])
+    assert indexed_ids(store) == [last["id"]]
     assert store.delete_memory(last["id"])
+    assert indexed_ids(store) == [middle["id"]]
     assert store.list_memories(PERSONA) == [middle]
     assert store.get_memory(first["id"])["superseded_by"] == middle["id"]
     assert store.list_memories(PERSONA, query="middle") == [middle]
+    store.add_memory(PERSONA, "fact", "distractor", importance=5)
+    assert store.recall(PERSONA, "middle", limit=1)[0]["id"] == middle["id"]
 
 
 def test_hybrid_recall_uses_each_signal_and_only_tracks_returned_memories(store: MemoryStore) -> None:
@@ -193,6 +241,16 @@ def test_inactive_fts_hit_does_not_dilute_active_keyword_score(store: MemoryStor
     store.supersede(obsolete["id"], distractor["id"])
     assert store.recall(PERSONA, "paper saffron", limit=1)[0]["id"] == active["id"]
     assert store.get_memory(obsolete["id"])["recall_count"] == 0
+
+
+def test_recall_scores_keyword_matches_outside_the_fts_pool(store: MemoryStore) -> None:
+    # At limit 8, the shorter hits fill all 64 FTS slots. The importance
+    # pool still selects the slightly longer hit, which must get its BM25 score.
+    for _ in range(64):
+        store.add_memory(PERSONA, "fact", "piano in final scene", importance=1)
+    important = store.add_memory(PERSONA, "fact", "piano in final scene reprise", importance=5)
+    assert store.recall(PERSONA, "piano", limit=9)[0]["id"] == important["id"]
+    assert store.recall(PERSONA, "piano", limit=8)[0]["id"] == important["id"]
 
 
 def test_large_recall_bounds_rows_and_skips_vector_decoding_without_query(
@@ -441,6 +499,8 @@ class ScriptedLLM:
 
 
 @pytest.mark.parametrize("invalid", [
+    pytest.param({"supersede_ids": [None]}, id="null-supersede-id"),
+    pytest.param({"memories": [{"summary": "线索", "supersede_ids": [None]}]}, id="bad-nested-id"),
     {"memories": [{"summary": None}]},
     {"taste_traits": [{"category": "unknown", "label": "bad"}]},
 ])
@@ -518,6 +578,8 @@ async def test_consolidation_validates_model_edits_and_keeps_personas_isolated(c
     assert store.get_memory(old["id"])["superseded_by"] == active["id"]
     assert store.get_memory(foreign["id"])["superseded_by"] is None
     assert store.get_memory(stale["id"])["superseded_by"] == old["id"]
+    assert sorted(indexed_ids(store)) == sorted([foreign["id"], active["id"]])
+    assert store.list_memories(PERSONA, query="旧线", include_superseded=True)[0]["id"] == old["id"]
     assert [t["label"] for t in store.list_taste_traits(PERSONA)] == ["节奏快"]
     assert store.list_messages(PERSONA, "s", unconsolidated_only=True) == []
     assert len(store.list_messages(PERSONA, "elsewhere", unconsolidated_only=True)) == 1
@@ -575,7 +637,8 @@ async def test_consolidation_sends_json_instructions_and_only_relevant_data(stor
     text = "".join(m["content"] for m in prompt)
     assert "熟悉的梗" in text and old["id"] in text and "embedding" not in text
     assert result["superseded_count"] == 0 and store.get_memory(old["id"])["superseded_by"] is None
-    assert not store.list_messages(PERSONA, "s", unconsolidated_only=True)
+    # Even a real ID is not an actionable correction without a replacement.
+    assert len(store.list_messages(PERSONA, "s", unconsolidated_only=True)) == 1
 
 
 async def test_bad_model_fields_do_not_pollute_the_batch(store: MemoryStore) -> None:

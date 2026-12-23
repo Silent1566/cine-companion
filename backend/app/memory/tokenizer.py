@@ -28,9 +28,14 @@ def build_search_tokens(text: str) -> str:
     return " ".join(tokens)
 
 
+def search_terms(text: str) -> list[str]:
+    """Bound the same normalized terms for FTS and historical searches."""
+    return list(dict.fromkeys(build_search_tokens(text).split()))[:_MAX_MATCH_TERMS]
+
+
 def build_fts_match_query(text: str) -> str:
     """Quote every generated token so arbitrary punctuation cannot alter MATCH."""
-    tokens = list(dict.fromkeys(build_search_tokens(text).split()))[:_MAX_MATCH_TERMS]
+    tokens = search_terms(text)
     # The tokenizer emits only word characters. Quoting makes even reserved
     # FTS5 words such as OR/NEAR literal; only this function inserts operators.
     return " OR ".join(f'"{token}"' for token in tokens)
