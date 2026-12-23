@@ -14,6 +14,8 @@ from app.config import Settings
 from app.db.database import Database
 from app.llm.openai_client import OpenAICompatClient
 from app.llm.router import SLOTS, ModelRouter
+from app.voice.providers import VoiceService
+from app.avatar.assets import AvatarAssetStore
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +32,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db = db
     model_router = ModelRouter(db, settings)
     app.state.model_router = model_router
+    app.state.voice_service = VoiceService(model_router)
+    app.state.avatar_store = AvatarAssetStore(db, settings.data_dir / "assets" / "avatars")
     app.state.llm_client = OpenAICompatClient(model_router)
     cine_catalog = CineCatalogService(db, TmdbAdapter(model_router), DoubanAdapter(model_router))
     app.state.cine_catalog = cine_catalog
@@ -40,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.bond_engine = bond_engine
     app.state.consolidator = MemoryConsolidator(db, memory_store, bond_engine, app.state.llm_client)
     app.include_router(rest_config.router, dependencies=[Depends(require_auth)])
+    app.include_router(rest_config.files_router)
     app.include_router(rest_cine.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_personas.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_memories.router, dependencies=[Depends(require_auth)])
@@ -57,7 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "auth_required": bool(settings.api_token),
             "capabilities": {
-                "sqlite": True, "fts5": True,
+                "sqlite": True, "fts5": True, "tts_ready": True,
                 **{f"{slot}_configured": model_router.is_configured(slot) for slot in SLOTS},
             },
         }
