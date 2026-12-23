@@ -166,8 +166,6 @@ async def test_companion_failure_or_out_of_range_preserves_user_rating(db, reply
     assert catalog.get_media(FILM.media_key) is not None
 
 
-
-
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -196,6 +194,7 @@ async def test_tmdb_search_uses_configured_slot_and_maps_movie_and_tv_results(db
         adapter = TmdbAdapter(router, client)
         [movie] = await adapter.search("肖申克", "movie")
         [show] = await adapter.search("game", None)
+        [tv] = await adapter.search("game", "tv")
     assert (movie["media_key"], movie["original_title"], movie["year"]) == (
         "tmdb:movie:278", "The Shawshank Redemption", 1994)
     assert (movie["poster_url"], movie["genres"], movie["external_ratings"]) == (
@@ -203,8 +202,10 @@ async def test_tmdb_search_uses_configured_slot_and_maps_movie_and_tv_results(db
     assert (show["media_key"], show["media_type"], show["title"], show["year"]) == (
         "tmdb:tv:1399", "tv", "权力的游戏", 2011)
     assert show["external_ratings"] == {"tmdb": 0.0}
-    assert [r.url.path for r in requests] == ["/3/search/movie", "/3/search/multi"]
-    assert requests[0].headers["authorization"] == "Bearer tmdb-secret"
+    assert [r.url.path for r in requests] == ["/3/search/movie", "/3/search/multi", "/3/search/tv"]
+    assert tv == show
+    assert requests[0].url.params["api_key"] == "tmdb-secret"
+    assert requests[0].extensions["timeout"]["read"] == 8.0
 
 
 @pytest.mark.asyncio
@@ -246,8 +247,6 @@ async def test_unconfigured_metadata_adapters_return_no_results(db):
     assert len(requests) == 1 and requests[0].url.path == "/j/subject_suggest"
 
 
-
-
 @pytest.mark.asyncio
 async def test_tmdb_uses_environment_key_without_external_network(db, monkeypatch):
     monkeypatch.setenv("TMDB_API_KEY", "environment-key")
@@ -262,10 +261,7 @@ async def test_tmdb_uses_environment_key_without_external_network(db, monkeypatc
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         [item] = await TmdbAdapter(router, client).search("搏击俱乐部", "movie")
     assert item["media_key"] == "tmdb:movie:550" and item["external_ratings"] == {"tmdb": 8.4}
-    assert requests[0].headers["authorization"] == "Bearer environment-key"
-
-
-
+    assert requests[0].url.params["api_key"] == "environment-key"
 
 
 from fastapi.testclient import TestClient
@@ -318,7 +314,7 @@ def test_cine_rest_routes_auth_and_colon_media_keys(tmp_path):
     app.state.cine_catalog = CineCatalogService(app.state.db, Results(
         {"media_key":"tmdb:movie:278", "media_type":"movie", "title":"film", "tmdb_id":278}))
     app.state.cine_recommender = CineRecommender(
-        app.state.db, app.state.memory_store, app.state.cine_catalog, app.state.llm_client)
+        app.state.db, app.state.memory_store, app.state.cine_catalog, Chat(ValueError("not configured")))
     with TestClient(app) as client:
         url = "/api/v1/cine/media/tmdb%3Amovie%3A278"
         assert client.get("/api/v1/cine/media").status_code == 401
@@ -339,3 +335,122 @@ def test_cine_rest_routes_auth_and_colon_media_keys(tmp_path):
         assert client.post("/api/v1/cine/ratings", json={"persona_id":PERSONA, "media_ref":{
             "media_key":"tmdb:movie:278", "media_type":"movie", "title":"film"}, "user_score":11}, headers=headers).status_code == 422
         assert client.get("/api/v1/cine/search", headers=headers).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_rating_with_second_provider_key_uses_canonical_media_row(db):
+    catalog = CineCatalogService(db)
+    catalog.upsert_media_status(FILM, "watching", {"tmdb": 8.7})
+    alias = MediaRef(media_key="douban:movie:278", media_type="movie", title=FILM.title,
+                     year=FILM.year, douban_id="1292052")
+    rec = CineRecommender(db, MemoryStore(db), catalog, FakeRatingLLM())
+    card = await rec.submit_rating(PERSONA, alias, 8.5, "两边的身份应汇合")
+    assert card["media_key"] == FILM.media_key
+    assert card["external_ratings"] == {"tmdb": 8.7}
+    assert catalog.get_media(FILM.media_key)["watch_status"] == "watching"
+    assert len(catalog.list_media()) == 1 and len(rec.list_ratings()) == 1
+
+
+def test_catalog_keeps_movie_and_tv_identities_separate(db):
+    catalog = CineCatalogService(db)
+    movie = MediaRef(media_key="tmdb:movie:900", media_type="movie", title="同名作品", year=2020)
+    show = MediaRef(media_key="tmdb:tv:901", media_type="tv", title="同名作品", year=2020)
+    catalog.upsert_media_status(movie, "watched")
+    catalog.upsert_media_status(show, "watchlist")
+    assert {item["media_key"] for item in catalog.list_media()} == {movie.media_key, show.media_key}
+    assert catalog.get_media(movie.media_key)["media_type"] == "movie"
+    assert catalog.get_media(show.media_key)["media_type"] == "tv"
+
+
+def test_all_cine_routes_enforce_exact_bearer_auth(tmp_path):
+    application = create_app(Settings(data_dir=tmp_path, api_token="cine-secret"))
+    calls = [
+        ("get", "/api/v1/cine/search?q=film"), ("post", "/api/v1/cine/recommend"),
+        ("get", "/api/v1/cine/media"), ("get", "/api/v1/cine/media/tmdb:movie:123"),
+        ("put", "/api/v1/cine/media/tmdb:movie:123"), ("get", "/api/v1/cine/ratings"),
+        ("post", "/api/v1/cine/ratings"),
+    ]
+    with TestClient(application) as client:
+        for method, path in calls:
+            for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "bearer cine-secret"}):
+                response = client.request(method.upper(), path, headers=headers)
+                assert response.status_code == 401
+                assert response.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("status", ["watched", "dropped"])
+async def test_recommendation_excludes_alternate_provider_title_when_saved_year_unknown(db, status):
+    catalog = CineCatalogService(db, Results({"media_key": "douban:movie:1292052",
+        "title": FILM.title, "media_type": "movie", "year": 1994}))
+    catalog.upsert_media_status(FILM.model_copy(update={"year": None}), status)
+    engine = CineRecommender(db, MemoryStore(db), catalog, Chat('{"recommendations":[]}'))
+    assert await engine.recommend(PERSONA, "经典") == []
+
+
+async def test_recommendation_rechecks_status_changed_while_llm_was_running(db):
+    catalog = CineCatalogService(db, Results(FILM.model_dump()))
+
+    class ChangedStatusLLM:
+        async def complete(self, slot, messages, json_mode=False):
+            catalog.upsert_media_status(FILM, "dropped")
+            return json.dumps({"recommendations": [{"media_key": FILM.media_key}]})
+
+    engine = CineRecommender(db, MemoryStore(db), catalog, ChangedStatusLLM())
+    assert await engine.recommend(PERSONA, "经典") == []
+
+
+async def test_rescoring_existing_rating_updates_taste_without_duplicate_evidence(db):
+    catalog, store = CineCatalogService(db), MemoryStore(db)
+    catalog.upsert_media_status(SHOW, "watching", genres=["悬疑"])
+    engine = CineRecommender(db, store, catalog, FakeRatingLLM())
+    first = await engine.submit_rating(PERSONA, SHOW, 6)
+    updated = await engine.submit_rating(PERSONA, SHOW, 9)
+    assert updated["id"] == first["id"]
+    assert {(t["category"], t["label"], t["evidence_count"]) for t in store.list_taste_traits(PERSONA)} == {
+        ("genre_like", "悬疑", 1)}
+    await engine.submit_rating(PERSONA, SHOW, 9.5)
+    assert store.list_taste_traits(PERSONA)[0]["evidence_count"] == 1
+    await engine.submit_rating(PERSONA, SHOW, 3)
+    active = [t for t in store.list_taste_traits(PERSONA) if t["evidence_count"]]
+    assert [(t["category"], t["label"], t["evidence_count"]) for t in active] == [("genre_dislike", "悬疑", 1)]
+
+
+@pytest.mark.parametrize("adapter_class,slot,body", [
+    (TmdbAdapter, "tmdb", {"results": [{"id": 1, "title": "Bad score", "vote_average": "NaN"}]}),
+    (DoubanAdapter, "douban", [{"id": "1", "type": "movie", "title": "Bad score", "rating": "Infinity"}]),
+])
+async def test_metadata_ignores_nonfinite_source_scores(db, adapter_class, slot, body):
+    router = ModelRouter(db, Settings(data_dir=db.db_path.parent))
+    router.upsert_slot(SlotConfig(slot, slot, "https://mock.test/3", api_key="key"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=body))) as client:
+        [item] = await adapter_class(router, client).search("bad", "movie")
+    assert item.get("external_ratings", {}) == {}
+    assert json.dumps(item, allow_nan=False)
+
+
+def test_rest_media_update_rejects_invalid_source_ref_without_crashing(tmp_path):
+    application = create_app(Settings(data_dir=tmp_path, api_token=None))
+    with TestClient(application, raise_server_exceptions=False) as client:
+        response = client.put("/api/v1/cine/media/tmdb:tv:1", json={
+            "media_key": "tmdb:tv:1", "media_type": "tv", "title": "Series",
+            "watch_status": "watching", "source_ref": {"site_key": "some-site"},
+        })
+        assert response.status_code == 422
+
+
+def test_cine_rest_filters_unknown_personas_and_invalid_requests(tmp_path):
+    application = create_app(Settings(data_dir=tmp_path, api_token=None))
+    application.state.cine_catalog = CineCatalogService(application.state.db)
+    application.state.cine_recommender = CineRecommender(
+        application.state.db, application.state.memory_store, application.state.cine_catalog, FakeRatingLLM())
+    with TestClient(application) as client:
+        assert client.post("/api/v1/cine/recommend", json={
+            "persona_id": "missing", "mood_prompt": "mystery"}).status_code == 404
+        assert client.post("/api/v1/cine/ratings", json={
+            "persona_id": "missing", "media_ref": FILM.model_dump(), "user_score": 8}).status_code == 404
+        for params in ({"watch_status": "bad"}, {"limit": 0}, {"limit": 1001}):
+            assert client.get("/api/v1/cine/media", params=params).status_code == 422
+        assert client.get("/api/v1/cine/search", params={"q": "movie", "media_type": "person"}).status_code == 422
+        assert client.get("/api/v1/cine/media/missing").status_code == 404
+        assert client.get("/api/v1/cine/ratings", params={"media_key": FILM.media_key}).json() == []
+        assert application.state.cine_catalog.list_media() == []

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 from contextlib import AbstractAsyncContextManager, closing, nullcontext
@@ -48,14 +49,19 @@ class TmdbAdapter(_HttpAdapter):
             return []
         base = cfg.base_url.rstrip("/") if cfg and cfg.base_url else "https://api.themoviedb.org/3"
         endpoint = media_type or "multi"
+        params, headers = {"query": query}, {"Accept": "application/json"}
+        if api_key.count(".") == 2 or (cfg and cfg.options.get("auth") == "bearer"):
+            headers["Authorization"] = f"Bearer {api_key}"
+        else:
+            params["api_key"] = api_key
         try:
             async with self._http() as client:
-                response = await client.get(f"{base}/search/{endpoint}", params={"query": query},
-                                            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"})
+                response = await client.get(f"{base}/search/{endpoint}", params=params,
+                                            headers=headers, timeout=8.0)
                 response.raise_for_status()
                 payload = response.json()
         except (httpx.HTTPError, ValueError):
-            logger.warning("TMDB search failed", exc_info=True)
+            logger.warning("TMDB search failed; metadata is unavailable")
             return []
         results = payload.get("results", []) if isinstance(payload, dict) else []
         output = []
@@ -82,8 +88,8 @@ class TmdbAdapter(_HttpAdapter):
             try:
                 score = float(item["vote_average"])
             except (KeyError, ValueError, TypeError):
-                score = 0.0
-            if score is not None and "vote_average" in item:
+                score = None
+            if score is not None and math.isfinite(score):
                 row["external_ratings"] = {"tmdb": score}
             output.append(row)
         return output
@@ -103,7 +109,8 @@ class DoubanAdapter(_HttpAdapter):
         try:
             async with self._http() as client:
                 response = await client.get(url, params={"q": query},
-                    headers={"User-Agent": "CineCompanion/0.1 (+metadata search)", "Accept": "application/json"})
+                    headers={"User-Agent": "CineCompanion/0.1 (+metadata search)", "Accept": "application/json"},
+                    timeout=8.0)
                 response.raise_for_status()
                 payload = response.json()
         except (httpx.HTTPError, ValueError):
@@ -142,7 +149,7 @@ class DoubanAdapter(_HttpAdapter):
                 numeric_score = float(score) if score is not None else None
             except (ValueError, TypeError):
                 numeric_score = None
-            if numeric_score is not None:
+            if numeric_score is not None and math.isfinite(numeric_score):
                 row["external_ratings"] = {"douban": numeric_score}
             output.append(row)
         return output
@@ -228,9 +235,14 @@ class CineCatalogService:
         with closing(self.db.connect()) as conn:
             row = conn.execute("SELECT * FROM media_items WHERE media_key=?", (media.media_key,)).fetchone()
             if row is None and media.year is not None:
-                row = conn.execute("SELECT * FROM media_items WHERE lower(title)=lower(?) AND year IS ? ORDER BY updated_at DESC LIMIT 1",
-                                   (media.title, media.year)).fetchone()
+                row = conn.execute("SELECT * FROM media_items WHERE lower(title)=lower(?) AND year IS ? AND media_type=? ORDER BY updated_at DESC LIMIT 1",
+                                   (media.title, media.year, media.media_type)).fetchone()
         return _item(row) if row is not None else None
+
+    def ensure_media(self, media_ref: MediaRef) -> dict:
+        """Find or insert metadata without resetting a canonical item's status."""
+        existing = self._existing(media_ref)
+        return self.upsert_media_status(media_ref, existing["watch_status"] if existing else "none")
 
     def upsert_media_status(self, media_ref: MediaRef, watch_status: str,
                             external_ratings: dict | None = None, poster_url: str | None = None,

@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
-from app.schemas.common import MediaRef
+from app.schemas.common import MediaRef, SourceRef
 
 router = APIRouter(prefix="/api/v1")
 
@@ -32,7 +32,7 @@ class MediaStatusRequest(BaseModel):
     douban_id: str | None = None
     season: int | None = None
     episode: int | None = None
-    source_ref: dict | None = None
+    source_ref: SourceRef | None = None
     watch_status: Literal["none", "watchlist", "watching", "watched", "dropped"]
     external_ratings: dict | None = None
     poster_url: str | None = None
