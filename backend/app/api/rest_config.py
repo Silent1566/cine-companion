@@ -25,13 +25,14 @@ class SlotUpdates(BaseModel):
  model_config=ConfigDict(extra="forbid"); slots:list[SlotUpdate]=Field(min_length=1)
 adapter=TypeAdapter(SlotUpdate|SlotUpdates)
 @router.get("/config/providers")
-def list_providers(request):return {"slots":request.app.state.model_router.list_redacted()}
+def list_providers(request: Request):return {"slots":request.app.state.model_router.list_redacted()}
 def _save_slots(m,updates):
  if len({x.slot for x in updates})!=len(updates):raise HTTPException(422,"Each provider slot may appear only once")
- for u in updates:m.upsert_slot(u.apply(m.get_configured_slot(u.slot)))
+ configs=[u.apply(m.get_configured_slot(u.slot)) for u in updates]
+ for config in configs:m.upsert_slot(config)
  return {"slots":m.list_redacted()}
 @router.put("/config/providers")
-async def put_providers(request):
+async def put_providers(request: Request):
  try:x=adapter.validate_python(await request.json())
  except ValueError:raise HTTPException(422,"Invalid provider configuration") from None
  return await run_in_threadpool(_save_slots,request.app.state.model_router,x.slots if isinstance(x,SlotUpdates) else [x])
@@ -46,7 +47,7 @@ async def tts(payload:TTSRequest,request:Request,raw:bool=False):
 async def transcribe(request:Request,file:UploadFile=File(...)):
  return {"text":await request.app.state.voice_service.transcribe(await file.read(),file.filename or "audio.webm",file.content_type or "audio/webm")}
 @router.get("/avatars")
-def avatars(request):return {"avatars":request.app.state.avatar_store.list_assets()}
+def avatars(request: Request):return {"avatars":request.app.state.avatar_store.list_assets()}
 @router.post("/avatars",status_code=201)
 async def import_avatar(request:Request,file:UploadFile=File(...),name:str=Form(...),format:str|None=Form(None)):
  data=await file.read(); kind=(format or file.filename or "").lower()
@@ -55,13 +56,13 @@ async def import_avatar(request:Request,file:UploadFile=File(...),name:str=Form(
   return await run_in_threadpool(request.app.state.avatar_store.import_live2d_zip,name,data)
  except ValueError as e:raise HTTPException(400,str(e)) from e
 @router.patch("/avatars/{asset_id}")
-def patch_avatar(asset_id,request:Request,payload:dict):
+def patch_avatar(asset_id: str, request: Request, payload: dict):
  result=None
  if "expression_map" in payload:result=request.app.state.avatar_store.update_expression_map(asset_id,payload["expression_map"])
  if result is None:raise HTTPException(404,"Avatar not found")
  return result
 @router.delete("/avatars/{asset_id}")
-def delete_avatar(asset_id,request:Request):
+def delete_avatar(asset_id: str, request: Request):
  try:ok=request.app.state.avatar_store.delete_asset(asset_id)
  except ValueError as e:raise HTTPException(400,str(e)) from e
  if not ok:raise HTTPException(404,"Avatar not found")
