@@ -2,11 +2,11 @@
 
 CineCompanion 是面向个人的 AI 影视陪伴应用，将角色聊天、长期记忆、影视搜索推荐与可导入形象放在一个本地优先的体验中。
 
-## M1 已交付
+## 已交付里程碑（M1 + M2 + M3 完整版）
 
-- 伴侣角色、文字与语音聊天、羁绊成长和可查看/管理的长期记忆。
-- TMDB/豆瓣影视搜索、推荐与评分；Edge TTS 及可插拔语音接口。
-- React 前端含回忆墙、品味画像、配置中心和内置动态形象。
+- **M1 核心底座**：三内置伴侣角色（小影/阿澈/栗子）、文字/语音对话（实时思考动效与安全 Markdown）、四层长期记忆与羁绊成长、TMDB/豆瓣搜索推荐与三方打分、VRM/Live2D 形象导入。
+- **M2 防剧透陪看与实时语音**：内置本地放映室（视频 + SRT/ASS/VTT 字幕解析）、桌面/窗口捕获（`getDisplayMedia` + 8×8 帧差抽帧）、严格服务端时间码防剧透闸门、主动弹幕与档位秒切（`quiet`/`balanced`/`chatty`）、建议暂停/回退提示、完播自动生成可编辑观影手账与羁绊推进、实时 VAD 语音打断。
+- **M3 多角色共看、MCP 工具桥与跨端套件**：多伴侣同房间轮流吐槽且记忆/手账完全隔离（`/ws/v1/watch/room/{id}`）、标准 MCP（`stdio` + `streamable_http`）与一键预设 `dsh-free-search-mcp`、极简嵌入页 `/embed/avatar`、冻结的 `v1` 协议文档与 Flutter/Android 接入示例（见 `docs/integration/`）。
 
 ## PC 一键启动
 
@@ -62,7 +62,8 @@ chmod +x scripts/start.sh
 
 REST API 位于 `/api/v1/*`，健康检查为 `GET /api/v1/health`；实时会话使用 `/ws/v1/*`。设置令牌时，受保护接口通过 Bearer Token 认证。形象页支持用户导入自己的 VRM 或 Live2D 资源；仓库不附带受限授权模型。
 
-## 路线图
+## 跨端接入（面向 `webhtv-pc` / Android）
 
-- **M2**：防剧透本地放映室、实时语音打断、弹幕与观影手账。
-- **M3**：多角色共看、MCP 影视工具桥、嵌入页与跨端接入套件。
+- 完整 `v1` REST / WebSocket 契约见 [`docs/integration/v1-protocol.md`](docs/integration/v1-protocol.md)。
+- 嵌入形象页：`/embed/avatar?persona_id=persona-default&bg=transparent&compact=1`（支持 `window.postMessage` 同步表情与口型）。
+- 参考接入代码：[`docs/integration/flutter_client_example.dart`](docs/integration/flutter_client_example.dart) 与 [`docs/integration/android_client_example.kt`](docs/integration/android_client_example.kt)。

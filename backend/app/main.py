@@ -12,6 +12,7 @@ from app.api import (
     rest_mcp,
     rest_memories,
     rest_personas,
+    rest_watch,
     ws_session,
 )
 from app.auth import require_auth
@@ -30,6 +31,7 @@ from app.memory.growth import BondEngine
 from app.memory.store import MemoryStore
 from app.voice.base import STTProvider, TTSProvider
 from app.voice.providers import VoiceService
+from app.watch.session import WatchSessionService
 
 logger = logging.getLogger(__name__)
 
@@ -75,9 +77,14 @@ def create_app(
         db, memory_store, bond_engine, llm_client,
     )
     app.state.consolidator = consolidator
+    watch_service = WatchSessionService(
+        db, memory_store, bond_engine, consolidator=consolidator, llm_client=llm_client,
+    )
+    app.state.watch_service = watch_service
     app.state.chat_orchestrator = ChatOrchestrator(
         db, memory_store, bond_engine, consolidator, llm_client, voice_service,
         tool_manager=mcp_manager,
+        watch_service=watch_service,
     )
     app.include_router(rest_config.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_config.files_router)
@@ -85,6 +92,7 @@ def create_app(
     app.include_router(rest_cine.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_personas.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_memories.router, dependencies=[Depends(require_auth)])
+    app.include_router(rest_watch.router, dependencies=[Depends(require_auth)])
     app.include_router(ws_session.router)
     app.add_middleware(
         CORSMiddleware,
@@ -102,6 +110,8 @@ def create_app(
             "capabilities": {
                 "sqlite": True, "fts5": True, "tts_ready": True,
                 "tools_ready": True,
+                "watch_ready": True,
+                "multi_persona_watch": True,
                 "mcp_enabled_count": sum(1 for item in mcp_store.list_servers() if item.enabled),
                 **{f"{slot}_configured": model_router.is_configured(slot) for slot in SLOTS},
             },

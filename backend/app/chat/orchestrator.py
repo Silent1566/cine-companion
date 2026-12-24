@@ -21,6 +21,7 @@ from app.memory.store import MemoryStore
 from app.schemas.common import AvatarCommand
 from app.voice.base import split_sentences
 from app.voice.providers import VoiceService
+from app.watch.models import WatchContextSnapshot, WatchServiceProtocol
 
 Emit = Callable[[str, dict], Awaitable[None]]
 logger = logging.getLogger(__name__)
@@ -122,6 +123,7 @@ class ChatOrchestrator:
         consolidation_threshold: int = 12,
         tool_manager: ToolManagerProtocol | None = None,
         max_tool_rounds: int = 3,
+        watch_service: WatchServiceProtocol | None = None,
     ) -> None:
         self.db = db
         self.memory_store = memory_store
@@ -132,6 +134,7 @@ class ChatOrchestrator:
         self.consolidation_threshold = consolidation_threshold
         self.tool_manager = tool_manager
         self.max_tool_rounds = max_tool_rounds
+        self.watch_service = watch_service
 
     def _load_persona(self, persona_id: str) -> sqlite3.Row:
         with closing(self.db.connect()) as conn:
@@ -147,6 +150,8 @@ class ChatOrchestrator:
         persona: sqlite3.Row,
         text: str,
         episode_progress: dict | str | None,
+        watch_context: WatchContextSnapshot | None = None,
+        room_context: list[dict[str, str]] | None = None,
     ) -> str:
         try:
             embedding = await self.llm.embed(text)
@@ -194,7 +199,61 @@ class ChatOrchestrator:
                 "严禁提及、暗示或剧透任何超出当前进度的剧情发展；"
                 "若伴侣知识库中包含后续剧透，必须站在当前进度与用户一起推理猜测。"
             )
+        if watch_context is not None and watch_context.prompt_block:
+            prompt.append(
+                "陪看上下文（严格防剧透，仅可使用当前播放进度）：\n"
+                + watch_context.prompt_block
+                + "\n严禁提及、暗示或剧透当前播放进度之后的内容。"
+            )
+        if room_context:
+            prompt.append(
+                "本轮其他陪看角色的发言（仅作上下文，不代表你的记忆）：\n"
+                + json.dumps(room_context, ensure_ascii=False)
+            )
         return "\n".join(prompt)
+
+    def _append_message(
+        self,
+        persona_id: str,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        emotion: str | None = None,
+        watch_session_id: str | None = None,
+    ) -> dict:
+        """Persist a message while allowing room participants to share a watch id.
+
+        MemoryStore correctly restricts normal messages to the watch-session owner.
+        M3 rooms additionally authorize participants through the room participant table,
+        so those rows are inserted here after that explicit membership check.
+        """
+        try:
+            return self.memory_store.append_message(
+                persona_id, session_id, role, content,
+                emotion=emotion, watch_session_id=watch_session_id,
+            )
+        except ValueError:
+            if watch_session_id is None:
+                raise
+            message_id = str(uuid4())
+            with closing(self.db.connect()) as conn, conn:
+                participant = conn.execute(
+                    "SELECT 1 FROM watch_session_participants "
+                    "WHERE watch_session_id = ? AND persona_id = ?",
+                    (watch_session_id, persona_id),
+                ).fetchone()
+                if participant is None:
+                    raise
+                conn.execute(
+                    "INSERT INTO messages(id, persona_id, session_id, watch_session_id, role, content, emotion) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (message_id, persona_id, session_id, watch_session_id, role, content, emotion),
+                )
+                row = conn.execute(
+                    "SELECT * FROM messages WHERE id = ?", (message_id,),
+                ).fetchone()
+            return dict(row)
 
     async def _execute_chat_tool(
         self,
@@ -212,6 +271,11 @@ class ChatOrchestrator:
             "tool_name": spec.name if spec else call.name,
             "server_name": spec.server_name if spec else "",
         }
+        await emit("chat.status", {
+            "turn_id": turn_id,
+            "stage": "tooling",
+            "message": f"正在通过 {payload['server_name'] or '工具'} 核对资料…",
+        })
         await emit("tool.call", {
             **payload, "status": "running", "summary": "", "duration_ms": 0,
         })
@@ -396,13 +460,23 @@ class ChatOrchestrator:
         cancel_event: asyncio.Event | None = None,
         turn_id: str | None = None,
         use_tools: bool = True,
+        watch_session_id: str | None = None,
+        room_context: list[dict[str, str]] | None = None,
     ) -> dict:
         turn_id = turn_id or str(uuid4())
         persona = self._load_persona(persona_id)
         history = self.memory_store.list_messages(
             persona_id, session_id, limit=12,
         )
-        self.memory_store.append_message(persona_id, session_id, "user", text)
+        self._append_message(
+            persona_id, session_id, "user", text,
+            watch_session_id=watch_session_id,
+        )
+        await emit("chat.status", {
+            "turn_id": turn_id,
+            "stage": "thinking",
+            "message": f"{persona['name']}正在思考…",
+        })
         command: AvatarCommand | None = None
         directive: AvatarCommand | None = None
         parts: list[str] = []
@@ -410,6 +484,9 @@ class ChatOrchestrator:
         seq = 0
         tts_enabled = request_tts
         interrupted = False
+        watch_context: WatchContextSnapshot | None = None
+        if watch_session_id is not None and self.watch_service is not None:
+            watch_context = self.watch_service.build_watch_context(watch_session_id)
 
         async def emit_avatar(avatar: AvatarCommand, speaking: bool) -> None:
             await emit("avatar.command", {
@@ -467,7 +544,7 @@ class ChatOrchestrator:
             nonlocal command, directive
             check_cancelled()
             system_prompt = await self._system_prompt(
-                persona, text, episode_progress,
+                persona, text, episode_progress, watch_context, room_context,
             )
             check_cancelled()
             messages = [
@@ -485,6 +562,11 @@ class ChatOrchestrator:
                 messages, text, episode_progress, use_tools,
                 turn_id, emit, check_cancelled,
             )
+            await emit("chat.status", {
+                "turn_id": turn_id,
+                "stage": "streaming",
+                "message": "正在组织回复…",
+            })
             try:
                 async for delta in stream:
                     check_cancelled()
@@ -557,9 +639,9 @@ class ChatOrchestrator:
         full_text = "".join(parts)
         command = directive or AvatarDirector.parse_reply(full_text)[1]
         if full_text or not interrupted:
-            self.memory_store.append_message(
+            self._append_message(
                 persona_id, session_id, "assistant", full_text,
-                emotion=command.emotion,
+                emotion=command.emotion, watch_session_id=watch_session_id,
             )
         await emit_avatar(command, speaking=False)
         result = {

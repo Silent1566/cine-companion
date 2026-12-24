@@ -470,6 +470,12 @@ async def test_disconnect_is_received_during_replacement_cleanup(
     try:
         assert (await asyncio.wait_for(outbound.get(), 3))["type"] == "websocket.accept"
         send_chat("original", "开始")
+        for stage in ("thinking", "streaming"):
+            frame = await asyncio.wait_for(outbound.get(), 3)
+            event = json.loads(frame["text"])
+            assert event["type"] == "chat.status"
+            assert event["payload"]["stage"] == stage
+            assert event["payload"]["turn_id"] == "original"
         for kind in ("avatar.command", "chat.delta"):
             frame = await asyncio.wait_for(outbound.get(), 3)
             assert json.loads(frame["text"])["type"] == kind

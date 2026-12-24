@@ -287,3 +287,75 @@
     justify-content: center;
   }
 }
+
+/* Warm amber thinking state around the portrait stage */
+.stage-thinking-frame {
+  position: relative;
+  border-radius: 15px;
+}
+.stage-thinking-frame.is-thinking::before {
+  position: absolute;
+  z-index: 5;
+  inset: -1px;
+  border: 1px solid rgba(231, 200, 143, .5);
+  border-radius: 16px;
+  box-shadow: 0 0 24px rgba(213, 173, 112, .16), inset 0 0 26px rgba(213, 173, 112, .08);
+  pointer-events: none;
+  content: "";
+  animation: stage-thinking-breathe 2.8s ease-in-out infinite;
+}
+.stage-thinking-frame.is-thinking .avatar-stage {
+  border-color: rgba(213, 173, 112, .5);
+  animation: stage-thinking-glow 2.8s ease-in-out infinite;
+}
+.stage-thinking-badge {
+  position: absolute;
+  z-index: 6;
+  top: 46px;
+  right: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid rgba(213, 173, 112, .48);
+  border-radius: 999px;
+  color: #f3d9a8;
+  background: rgba(40, 34, 25, .88);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .22), 0 0 16px rgba(213, 173, 112, .1);
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.35;
+  letter-spacing: .03em;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: stage-thinking-badge-in 260ms ease both;
+}
+.stage-thinking-spark {
+  color: #f1ca83;
+  animation: stage-thinking-sparkle 2.2s ease-in-out infinite;
+}
+@keyframes stage-thinking-breathe {
+  0%, 100% { opacity: .44; }
+  50% { opacity: 1; }
+}
+@keyframes stage-thinking-glow {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(213, 173, 112, .14), 0 12px 28px rgba(0, 0, 0, .24); }
+  50% { box-shadow: 0 0 0 1px rgba(231, 200, 143, .44), 0 0 26px rgba(213, 173, 112, .2), 0 12px 28px rgba(0, 0, 0, .24); }
+}
+@keyframes stage-thinking-sparkle {
+  0%, 100% { opacity: .72; transform: scale(.9) rotate(-6deg); }
+  50% { opacity: 1; transform: scale(1.12) rotate(8deg); }
+}
+@keyframes stage-thinking-badge-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-thinking-frame.is-thinking::before,
+  .stage-thinking-frame.is-thinking .avatar-stage,
+  .stage-thinking-badge,
+  .stage-thinking-spark {
+    animation: none !important;
+  }
+  .stage-thinking-frame.is-thinking::before { opacity: .8; }
+}

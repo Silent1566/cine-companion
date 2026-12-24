@@ -1,3 +1,6 @@
+import type { ProactiveMode, WatchSession, WatchSessionCreatePayload, WatchSessionEndPayload, WatchSessionEndResponse, WatchStatus } from "./watchTypes";
+export type * from "./watchTypes";
+
 export type AvatarEmotion = "neutral" | "happy" | "amused" | "surprised" | "thinking" | "touched" | "annoyed" | "sleepy";
 
 export interface AvatarCommand {
@@ -134,6 +137,25 @@ export function buildWsUrl(baseUrl: string, personaId: string, token: string): s
   return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }
 
+export function buildWatchRoomWsUrl(baseUrl: string, watchSessionId: string, token: string): string {
+  const base = normalizedBase(baseUrl) || (typeof window !== "undefined" ? `${window.location.protocol}//${window.location.host}` : "http://127.0.0.1:8765");
+  const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+  const url = `${wsBase}/ws/v1/watch/room/${encodeURIComponent(watchSessionId)}`;
+  return token ? `${url}?token=${encodeURIComponent(token)}` : url;
+}
+
+export interface WatchSessionListQuery {
+  persona_id?: string;
+  status?: WatchStatus;
+  limit?: number;
+}
+
+export interface WatchSessionUpdatePayload {
+  proactive_mode?: ProactiveMode;
+  status?: "active" | "paused";
+  persona_ids?: string[];
+}
+
 export function buildAvatarFileUrl(baseUrl: string, assetId: string, filePath: string, token = ""): string {
   const base = normalizedBase(baseUrl);
   const encodedPath = filePath.split("/").filter(Boolean).map(encodeURIComponent).join("/");
@@ -206,4 +228,20 @@ export const api = {
     const form = new FormData(); form.append("file", blob, filename);
     return request<{ text: string }>("/api/v1/voice/transcribe", { method: "POST", body: form });
   },
+  listWatchSessions: (query?: WatchSessionListQuery) => {
+    const params = new URLSearchParams();
+    if (query?.persona_id) params.set("persona_id", query.persona_id);
+    if (query?.status) params.set("status", query.status);
+    if (typeof query?.limit === "number" && Number.isFinite(query.limit)) params.set("limit", String(query.limit));
+    const search = params.toString();
+    return request<{ sessions: WatchSession[] }>(`/api/v1/watch/sessions${search ? `?${search}` : ""}`);
+  },
+  createWatchSession: (body: WatchSessionCreatePayload) =>
+    request<WatchSession>("/api/v1/watch/sessions", { method: "POST", body: JSON.stringify(body) }),
+  getWatchSession: (watchSessionId: string) =>
+    request<WatchSession>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}`),
+  updateWatchSession: (watchSessionId: string, body: WatchSessionUpdatePayload) =>
+    request<WatchSession>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}`, { method: "PATCH", body: JSON.stringify(body) }),
+  endWatchSession: (watchSessionId: string, body?: WatchSessionEndPayload) =>
+    request<WatchSessionEndResponse>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}/end`, { method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
 };

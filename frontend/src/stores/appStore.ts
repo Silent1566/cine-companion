@@ -1,9 +1,11 @@
 import { create } from "zustand";
 import { configureClient, type AvatarCommand, type Persona, type ToolCall } from "../api/client";
+import type { ChatStatusEvent, ChatTurnStage } from "../api/watchTypes";
 
 export type ChatRole = "user" | "assistant" | "system" | "danmaku";
 export interface ChatMessage { id: string; role: ChatRole; content: string; emotion?: string; createdAt?: number }
-export type PageId = "companion" | "cine" | "memories" | "settings";
+export interface PendingTurn { turnId: string; stage: ChatTurnStage; message: string; startedAt: number }
+export type PageId = "companion" | "watch" | "cine" | "memories" | "settings";
 export interface ServiceInfo { version: string; authRequired: boolean; chatConfigured: boolean }
 export interface VerifiedChatModel {
   serviceBaseUrl: string;
@@ -31,6 +33,36 @@ export function applyAvatarCommand(command: AvatarCommand): AvatarCommand {
   return { ...command, intensity: Math.max(0, Math.min(1, Number.isFinite(command.intensity) ? command.intensity : 0.5)) };
 }
 
+export const PENDING_TURN_LABELS: Record<ChatTurnStage, string> = {
+  thinking: "正在思考…",
+  tooling: "正在核对资料…",
+  streaming: "正在整理回复…",
+};
+
+export function isChatTurnStage(value: unknown): value is ChatTurnStage {
+  return value === "thinking" || value === "tooling" || value === "streaming";
+}
+
+export function pendingTurnLabel(stage: ChatTurnStage, message?: string): string {
+  const trimmed = typeof message === "string" ? message.trim() : "";
+  return trimmed || PENDING_TURN_LABELS[stage];
+}
+
+function settleThinkingCommand(command: AvatarCommand, emotion?: string): AvatarCommand {
+  const wasThinking = command.emotion === "thinking";
+  const nextEmotion = (emotion as AvatarCommand["emotion"] | undefined) ?? (wasThinking ? "neutral" : command.emotion);
+  if (!wasThinking && !command.speaking && nextEmotion === command.emotion) return command;
+  return {
+    ...command,
+    emotion: nextEmotion,
+    speaking: false,
+    ...(wasThinking ? {
+      intensity: nextEmotion === "neutral" ? 0.45 : command.intensity,
+      gesture: command.gesture === "tilt" ? "none" : command.gesture,
+    } : {}),
+  };
+}
+
 function readStoredSettings(): { baseUrl: string; token: string } {
   try {
     const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -51,6 +83,7 @@ interface AppState {
   serviceInfo: ServiceInfo | null; chatModelVerified: VerifiedChatModel | null;
   page: PageId; personas: Persona[]; activePersonaId: string | null;
   messages: ChatMessage[]; avatarCommand: AvatarCommand; mouthOpen: number;
+  pendingTurn: PendingTurn | null;
   connected: boolean; ttsEnabled: boolean; banner: string | null;
   toolsEnabled: boolean; toolCalls: Record<string, ToolCall[]>;
   setApiSettings: (baseUrl: string, token: string) => void;
@@ -63,6 +96,10 @@ interface AppState {
   appendMessage: (message: ChatMessage) => void;
   appendDelta: (turnId: string, delta: string) => void;
   finishTurn: (turnId: string, text: string, emotion?: string) => void;
+  beginPendingTurn: (turnId: string, personaName?: string) => void;
+  applyChatStatus: (status: ChatStatusEvent) => void;
+  markTurnStreaming: (turnId: string) => void;
+  clearPendingTurn: () => void;
   setAvatarCommand: (command: AvatarCommand) => void;
   setMouthOpen: (value: number) => void;
   setConnected: (value: boolean) => void;
@@ -75,7 +112,7 @@ interface AppState {
 export const useAppStore = create<AppState>((set, get) => ({
   ...storedSettings, authenticated: null, serviceInfo: null, chatModelVerified: null, page: "companion", personas: [], activePersonaId: null, messages: [],
   avatarCommand: { emotion: "neutral", intensity: 0.45, gesture: "none", look_at: "user", speaking: false },
-  mouthOpen: 0, connected: false, ttsEnabled: true, banner: null,
+  mouthOpen: 0, pendingTurn: null, connected: false, ttsEnabled: true, banner: null,
   toolsEnabled: readToolsEnabled(), toolCalls: {},
   setApiSettings: (baseUrl, token) => {
     const cleanBase = baseUrl.trim().replace(/\/+$/, "");
@@ -97,19 +134,47 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPersonas: personas => {
     const active = get().activePersonaId;
     const nextActive = active && personas.some(persona => persona.id === active) ? active : personas[0]?.id ?? null;
-    set({ personas, activePersonaId: nextActive, ...(nextActive !== active ? { messages: [], toolCalls: {} } : {}) });
+    set(state => ({ personas, activePersonaId: nextActive, ...(nextActive !== active ? { messages: [], toolCalls: {}, pendingTurn: null, avatarCommand: settleThinkingCommand(state.avatarCommand) } : {}) }));
   },
-  selectPersona: activePersonaId => set({ activePersonaId, messages: [], toolCalls: {} }),
+  selectPersona: activePersonaId => set(state => ({ activePersonaId, messages: [], toolCalls: {}, pendingTurn: null, avatarCommand: settleThinkingCommand(state.avatarCommand) })),
   appendMessage: message => set(state => ({ messages: [...state.messages, message] })),
   appendDelta: (turnId, delta) => set(state => ({ messages: appendChatDelta(state.messages, turnId, delta) })),
   finishTurn: (turnId, text, emotion) => set(state => {
     const exists = state.messages.some(message => message.id === turnId && message.role === "assistant");
     const messages = exists ? state.messages.map(message => message.id === turnId && message.role === "assistant" ? { ...message, content: text, emotion } : message) : [...state.messages, { id: turnId, role: "assistant" as const, content: text, emotion, createdAt: Date.now() }];
-    return { messages, avatarCommand: { ...state.avatarCommand, speaking: false, emotion: (emotion as AvatarCommand["emotion"] | undefined) ?? state.avatarCommand.emotion } };
+    return { messages, pendingTurn: null, avatarCommand: settleThinkingCommand(state.avatarCommand, emotion) };
+  }),
+  beginPendingTurn: (turnId, personaName) => {
+    const name = typeof personaName === "string" && personaName.trim() ? personaName.trim() : "影伴";
+    set({
+      pendingTurn: { turnId, stage: "thinking", message: `${name}正在思考…`, startedAt: Date.now() },
+      avatarCommand: { emotion: "thinking", intensity: 0.6, gesture: "tilt", look_at: "user", speaking: false },
+    });
+  },
+  applyChatStatus: status => {
+    if (!status || typeof status.turn_id !== "string" || !status.turn_id.trim() || !isChatTurnStage(status.stage)) return;
+    const turnId = status.turn_id.trim();
+    const message = pendingTurnLabel(status.stage, status.message);
+    set(state => {
+      const pending = state.pendingTurn;
+      if (!pending) return state;
+      if (pending.turnId === turnId && pending.stage === status.stage && pending.message === message) return state;
+      return { pendingTurn: { ...pending, turnId, stage: status.stage, message } };
+    });
+  },
+  markTurnStreaming: turnId => set(state => {
+    const pending = state.pendingTurn;
+    if (!pending || !turnId) return state;
+    if (pending.turnId === turnId && pending.stage === "streaming") return state;
+    return { pendingTurn: { ...pending, turnId, stage: "streaming", message: pending.stage === "streaming" ? pending.message : pendingTurnLabel("streaming") } };
+  }),
+  clearPendingTurn: () => set(state => {
+    if (!state.pendingTurn && state.avatarCommand.emotion !== "thinking") return state;
+    return { pendingTurn: null, avatarCommand: settleThinkingCommand(state.avatarCommand) };
   }),
   setAvatarCommand: command => set({ avatarCommand: applyAvatarCommand(command) }),
   setMouthOpen: value => set({ mouthOpen: Math.max(0, Math.min(1, value)) }),
-  setConnected: connected => set({ connected }),
+  setConnected: connected => set(state => connected ? { connected } : { connected, pendingTurn: null, mouthOpen: 0, avatarCommand: settleThinkingCommand(state.avatarCommand) }),
   setTtsEnabled: ttsEnabled => set({ ttsEnabled }),
   setToolsEnabled: toolsEnabled => {
     try { localStorage.setItem(TOOLS_ENABLED_STORAGE_KEY, String(toolsEnabled)); } catch { /* storage is optional; no tool data or secrets are persisted */ }
