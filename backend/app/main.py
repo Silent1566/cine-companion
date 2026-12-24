@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import (
     rest_cine,
     rest_config,
+    rest_mcp,
     rest_memories,
     rest_personas,
     ws_session,
@@ -22,6 +23,8 @@ from app.config import Settings
 from app.db.database import Database
 from app.llm.openai_client import OpenAICompatClient
 from app.llm.router import SLOTS, LLMClient, ModelRouter
+from app.mcp.manager import McpToolManager
+from app.mcp.store import McpServerStore
 from app.memory.consolidator import MemoryConsolidator
 from app.memory.growth import BondEngine
 from app.memory.store import MemoryStore
@@ -57,6 +60,10 @@ def create_app(
     app.state.llm_client = llm_client
     cine_catalog = CineCatalogService(db, TmdbAdapter(model_router), DoubanAdapter(model_router))
     app.state.cine_catalog = cine_catalog
+    mcp_store = McpServerStore(db)
+    mcp_manager = McpToolManager(mcp_store, cine_catalog=cine_catalog)
+    app.state.mcp_store = mcp_store
+    app.state.mcp_manager = mcp_manager
     memory_store = MemoryStore(db)
     bond_engine = BondEngine(db)
     app.state.memory_store = memory_store
@@ -70,9 +77,11 @@ def create_app(
     app.state.consolidator = consolidator
     app.state.chat_orchestrator = ChatOrchestrator(
         db, memory_store, bond_engine, consolidator, llm_client, voice_service,
+        tool_manager=mcp_manager,
     )
     app.include_router(rest_config.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_config.files_router)
+    app.include_router(rest_mcp.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_cine.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_personas.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_memories.router, dependencies=[Depends(require_auth)])
@@ -92,6 +101,8 @@ def create_app(
             "auth_required": bool(settings.api_token),
             "capabilities": {
                 "sqlite": True, "fts5": True, "tts_ready": True,
+                "tools_ready": True,
+                "mcp_enabled_count": sum(1 for item in mcp_store.list_servers() if item.enabled),
                 **{f"{slot}_configured": model_router.is_configured(slot) for slot in SLOTS},
             },
         }

@@ -36,6 +36,14 @@ chmod +x scripts/start.sh
 
 在陪伴舞台选择小影、阿澈或橘白猫栗子。三位影伴分别保留自己的记忆和羁绊。只想换外观时，在形象管理中给当前影伴分配形象，无需新建角色。已有数据库会在新版后端首次启动时自动升级，无需删除 `data`。
 
+## 外部工具与 MCP 插件
+
+影伴聊天默认已打通内置影视片库（TMDB / 豆瓣 / 本地缓存），并在「配置中心 -> 外部工具与 MCP 插件」支持标准 **MCP（Model Context Protocol）** 外部服务（`stdio` 与 `streamable_http` 传输协议）：
+
+- **一键接入免 Key 联网搜索**：点击预设「DSH 免费联网搜索」（`npx -y -p dsh-free-search dsh-free-search-mcp`，需本机已安装 Node.js / `npx`），可先点击「测试连接」预览可用工具再保存。
+- **中转模型兼容与防剧透**：支持 OpenAI 原生 Function Calling；若上游中转网关不支持 `tools` 参数，后端会自动降级为按需检索注入，并全程遵守当前防剧透进度锁。
+- **随时开关**：在陪伴舞台输入区可一键开关「工具核对」，回复过程中会展示实时工具调用状态。
+
 ## Docker 部署
 
 复制 `.env.example` 为 `.env`，按需配置密钥，然后运行 `docker compose up -d`。服务映射到 `8765`，SQLite 与上传资源保存在 `./data`。

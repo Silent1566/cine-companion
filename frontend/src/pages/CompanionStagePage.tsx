@@ -1,12 +1,24 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, Check, ChevronDown, Mic, MicOff, Plus, Send, Settings2, Sparkles, Square, Volume2, VolumeX, X } from "lucide-react";
-import { api, buildWsUrl, createWsEnvelope, type AvatarAsset, type AvatarCommand, type Persona, type WsEnvelope } from "../api/client";
+import { AlertTriangle, ArrowRight, Check, CheckCircle2, ChevronDown, Globe2, Mic, MicOff, Plus, Send, Settings2, Sparkles, Square, Volume2, VolumeX, X } from "lucide-react";
+import { api, buildWsUrl, createWsEnvelope, type AvatarAsset, type AvatarCommand, type Persona, type ToolCall, type WsEnvelope } from "../api/client";
 import { AvatarStage } from "../avatar/AvatarStage";
 import { BuiltinPortraitStage } from "../avatar/BuiltinPortraitStage";
 import { BUILTIN_PORTRAIT_ORDER, formatAssetOptionLabel, getBuiltinMetaByAssetId } from "../avatar/portraitRegistry";
 import { useAppStore } from "../stores/appStore";
 import { AudioPlayer } from "../voice/AudioPlayer";
 import { SpeechInput } from "../voice/SpeechInput";
+import "../components/McpSettingsPanel.css";
+
+function ToolCallStrip({ calls, pending = false }: { calls: ToolCall[]; pending?: boolean }) {
+  if (calls.length === 0) return null;
+  return <div className={pending ? "tool-call-strip pending" : "tool-call-strip"} role="status" aria-live="polite" aria-label="资料核对状态">{calls.map(call => {
+    const server = call.server_name || call.tool_name;
+    const duration = typeof call.duration_ms === "number" ? ` · ${(call.duration_ms / 1000).toFixed(1)}s` : "";
+    const text = call.status === "running" ? `正在通过 ${server} 核对资料…`
+      : call.status === "done" ? `已通过 ${server} 核对${duration}` : `${server} 核对未完成${duration}`;
+    return <span key={call.call_id} className={`tool-call-status ${call.status}`} title={call.summary || call.tool_name}>{call.status === "done" ? <CheckCircle2 size={12} /> : call.status === "error" ? <AlertTriangle size={12} /> : <Globe2 size={12} />}<span>{text}</span></span>;
+  })}</div>;
+}
 
 interface ChatPayload { text?: string; full_text?: string; turn_id?: string; delta?: string; emotion?: AvatarCommand["emotion"]; }
 interface PersonaDraft {
@@ -37,6 +49,8 @@ export function CompanionStagePage() {
   const messages = useAppStore(state => state.messages); const command = useAppStore(state => state.avatarCommand);
   const mouthOpen = useAppStore(state => state.mouthOpen); const connected = useAppStore(state => state.connected);
   const ttsEnabled = useAppStore(state => state.ttsEnabled); const banner = useAppStore(state => state.banner);
+  const toolsEnabled = useAppStore(state => state.toolsEnabled); const toolCalls = useAppStore(state => state.toolCalls);
+  const setToolsEnabled = useAppStore(state => state.setToolsEnabled); const updateToolCall = useAppStore(state => state.updateToolCall);
   const setPersonas = useAppStore(state => state.setPersonas); const selectPersona = useAppStore(state => state.selectPersona);
   const appendMessage = useAppStore(state => state.appendMessage); const appendDelta = useAppStore(state => state.appendDelta);
   const finishTurn = useAppStore(state => state.finishTurn); const setAvatarCommand = useAppStore(state => state.setAvatarCommand);
@@ -52,6 +66,7 @@ export function CompanionStagePage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const activePersona = useMemo(() => personas.find(persona => persona.id === activePersonaId) ?? null, [personas, activePersonaId]);
   const activeAvatar = useMemo(() => assets.find(asset => asset.id === activePersona?.avatar_asset_id) ?? null, [assets, activePersona?.avatar_asset_id]);
+  const pendingToolTurns = useMemo(() => Object.entries(toolCalls).filter(([turnId]) => !messages.some(message => message.role === "assistant" && message.id === turnId)), [toolCalls, messages]);
   const builtinShortcuts = useMemo(
     () => BUILTIN_PORTRAIT_ORDER.flatMap(meta => {
       const persona = personas.find(item => item.id === meta.defaultPersonaId);
@@ -85,7 +100,7 @@ export function CompanionStagePage() {
     return () => { alive = false; speechRef.current?.cancelRecording(); speechRef.current?.stop(); };
   }, [baseUrl, token, setPersonas, setBanner]);
 
-  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages]);
+  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, toolCalls]);
 
   useEffect(() => {
     audioRef.current?.dispose();
@@ -96,18 +111,20 @@ export function CompanionStagePage() {
     socket.onclose = () => { setConnected(false); };
     socket.onerror = () => { setBanner("连接影伴服务失败，请检查服务状态与鉴权设置。"); };
     socket.onmessage = event => {
+      if (socketRef.current !== socket || useAppStore.getState().activePersonaId !== activePersonaId) return;
       try {
         const envelope = JSON.parse(String(event.data)) as WsEnvelope<Record<string, unknown>>; const payload = envelope.payload;
         if (envelope.type === "chat.delta") { const data = payload as ChatPayload; if (data.turn_id && data.delta) appendDelta(data.turn_id, data.delta); }
         else if (envelope.type === "chat.done") { const data = payload as ChatPayload; if (data.turn_id && data.full_text !== undefined) finishTurn(data.turn_id, data.full_text, data.emotion); }
         else if (envelope.type === "avatar.command") setAvatarCommand(payload as unknown as AvatarCommand);
+        else if (envelope.type === "tool.call") updateToolCall(payload as unknown as ToolCall);
         else if (envelope.type === "voice.chunk") { audioRef.current?.enqueue(payload as { audio_base64: string; format?: string; seq?: number; text?: string }); }
         else if (envelope.type === "error") { const data = payload as { message?: string }; setBanner(data.message ?? "会话出现问题，请稍后重试。"); }
         else if (envelope.type === "memory.updated") { setSpeechNotice("这段对话已写入共同记忆。"); window.setTimeout(() => setSpeechNotice(null), 3400); }
       } catch { setBanner("收到无法识别的会话消息，请刷新后重试。"); }
     };
     return () => { socket.close(); if (socketRef.current === socket) socketRef.current = null; player.dispose(); setConnected(false); };
-  }, [baseUrl, token, activePersonaId, appendDelta, finishTurn, setAvatarCommand, setBanner, setConnected]);
+  }, [baseUrl, token, activePersonaId, appendDelta, finishTurn, setAvatarCommand, updateToolCall, setBanner, setConnected]);
 
   function sendMessage(event?: FormEvent): void {
     event?.preventDefault(); const text = draft.trim(); if (!text) return;
@@ -115,7 +132,7 @@ export function CompanionStagePage() {
     const id = makeId(); activeTurnRef.current = id;
     appendMessage({ id: `user-${id}`, role: "user", content: text, createdAt: Date.now() });
     const episodeProgress = episode.title.trim() ? { title: episode.title.trim(), season: Number(episode.season) || null, episode: Number(episode.episode) || null } : null;
-    const payload: Record<string, unknown> = { text, request_tts: ttsEnabled, episode_progress: episodeProgress };
+    const payload: Record<string, unknown> = { text, request_tts: ttsEnabled, use_tools: toolsEnabled, episode_progress: episodeProgress };
     socket.send(JSON.stringify(createWsEnvelope("chat.send", payload, id))); setDraft(""); setBanner(null);
   }
 
@@ -206,8 +223,12 @@ export function CompanionStagePage() {
         <AvatarStage asset={activeAvatar} fallbackAssetId={activePersona?.avatar_asset_id} baseUrl={baseUrl} token={token} command={command} mouthOpen={mouthOpen} onError={message => setSpeechNotice(message)} />
         <div className="episode-progress"><span className="episode-title">陪看进度 <small>防剧透提示</small></span><div className="episode-fields"><input aria-label="剧名" value={episode.title} onChange={event => setEpisode({ ...episode, title: event.target.value })} placeholder="剧名 / 电影名" /><input aria-label="季" value={episode.season} onChange={event => setEpisode({ ...episode, season: event.target.value })} placeholder="季" inputMode="numeric" /><input aria-label="集" value={episode.episode} onChange={event => setEpisode({ ...episode, episode: event.target.value })} placeholder="集" inputMode="numeric" /></div><span className="episode-hint">只记录你当前看到的位置</span></div>
       </div>
-      <section className="conversation-panel panel"><div className="conversation-heading"><div><h2>对话</h2><p>{activePersona ? `和 ${activePersona.name} 的这一刻` : "先挑一位影伴，开始今晚的谈话"}</p></div><button className={ttsEnabled ? "sound-toggle is-on" : "sound-toggle"} onClick={() => setTtsEnabled(!ttsEnabled)} title={ttsEnabled ? "关闭语音回复" : "开启语音回复"}>{ttsEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}<span>语音回复</span></button></div>
-        <div className="chat-scroll">{messages.length === 0 ? <div className="chat-empty"><span className="empty-mark"><Sparkles size={19} /></span><h3>对话从一个小问题开始</h3><p>聊聊刚看完的片子，或者说说今晚的心情。</p>{!activePersona && <button className="text-button" onClick={openCreatePersona}>创建第一位影伴 <ArrowRight size={13} /></button>}</div> : messages.map((message, index) => <article key={`${message.id}-${index}`} className={`chat-message ${message.role === "user" ? "from-user" : "from-companion"}`}><span className="chat-speaker">{message.role === "user" ? "我" : activePersona?.name ?? "影伴"}</span><p>{message.content || <span className="typing-dots">正在想一想…</span>}</p></article>)}<div ref={messagesEndRef} /></div>
+      <section className="conversation-panel panel"><div className="conversation-heading"><div><h2>对话</h2><p>{activePersona ? `和 ${activePersona.name} 的这一刻` : "先挑一位影伴，开始今晚的谈话"}</p></div><div className="companion-tool-actions">
+          <button type="button" role="switch" aria-checked={toolsEnabled} aria-label={toolsEnabled ? "关闭联网核对" : "开启联网核对"} className={toolsEnabled ? "sound-toggle tools-toggle is-on" : "sound-toggle tools-toggle"} onClick={() => setToolsEnabled(!toolsEnabled)} title={toolsEnabled ? "联网核对已开启：影伴可按需使用资料检索工具" : "联网核对已关闭：仅使用模型回复"}><Globe2 size={14} /><span>联网核对</span></button>
+          <button type="button" className={ttsEnabled ? "sound-toggle is-on" : "sound-toggle"} onClick={() => setTtsEnabled(!ttsEnabled)} title={ttsEnabled ? "关闭语音回复" : "开启语音回复"}>{ttsEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}<span>语音回复</span></button>
+        </div></div>
+        <div className="chat-scroll">{messages.length === 0 && pendingToolTurns.length === 0 ? <div className="chat-empty"><span className="empty-mark"><Sparkles size={19} /></span><h3>对话从一个小问题开始</h3><p>聊聊刚看完的片子，或者说说今晚的心情。</p>{!activePersona && <button className="text-button" onClick={openCreatePersona}>创建第一位影伴 <ArrowRight size={13} /></button>}</div> : messages.map((message, index) => <article key={`${message.id}-${index}`} className={`chat-message ${message.role === "user" ? "from-user" : "from-companion"}`}><span className="chat-speaker">{message.role === "user" ? "我" : activePersona?.name ?? "影伴"}</span>{message.role === "assistant" && <ToolCallStrip calls={toolCalls[message.id] ?? []} />}<p>{message.content || <span className="typing-dots">正在想一想…</span>}</p></article>)}
+          {pendingToolTurns.map(([turnId, calls]) => <ToolCallStrip key={turnId} calls={calls} pending />)}<div ref={messagesEndRef} /></div>
         {speechNotice && <div className="speech-notice" role="status">{speechNotice}</div>}
         <form className="chat-composer" onSubmit={sendMessage}><textarea value={draft} onChange={event => setDraft(event.target.value)} placeholder="写一句，或按住麦克风说出来…" aria-label="输入消息" rows={2} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendMessage(); } }} /><div className="composer-actions"><div><button type="button" className={listening || recording ? "icon-button mic-active" : "icon-button"} onClick={toggleMic} aria-label={listening || recording ? "停止录音" : "开始语音输入"}>{listening || recording ? <MicOff size={17} /> : <Mic size={17} />}</button><button type="button" className="icon-button interrupt-button" onClick={interrupt} disabled={!connected} aria-label="打断语音"><Square size={14} /></button><span className="composer-hint">Enter 发送 · Shift+Enter 换行</span></div><button className="button button-primary send-button" disabled={!draft.trim() || !connected}><Send size={15} />发送</button></div></form>
       </section>

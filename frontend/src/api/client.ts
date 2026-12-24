@@ -59,6 +59,35 @@ export interface ProviderConfig {
 
 export interface ChatProviderUpdate { slot: "chat"; provider: string; base_url: string; model: string; api_key?: string }
 
+export type McpTransport = "stdio" | "streamable_http";
+export interface McpPreset {
+  id: string; name: string; transport: McpTransport; command: string; args: string[]; url: string;
+  timeout_seconds: number; allowed_tools: string[]; description: string; docs_url: string;
+}
+export interface McpServer {
+  id: string; name: string; transport: McpTransport; enabled: boolean; command: string; args: string[];
+  env_keys: string[]; env_masked: Record<string, string>; url: string;
+  header_keys: string[]; headers_masked: Record<string, string>;
+  timeout_seconds: number; allowed_tools: string[]; description: string;
+}
+export interface McpToolSpec {
+  qualified_name: string; name: string; server_id: string; server_name: string; description: string;
+  input_schema: Record<string, unknown>; is_builtin: boolean;
+}
+export interface McpServerInput {
+  id?: string; name: string; transport: McpTransport; enabled?: boolean; command?: string; args?: string[];
+  env?: Record<string, string>; url?: string; headers?: Record<string, string>;
+  timeout_seconds?: number; allowed_tools?: string[]; description?: string;
+}
+export interface McpServerUpdate extends McpServerInput {
+  remove_env_keys?: string[]; clear_env?: boolean; remove_header_keys?: string[]; clear_headers?: boolean;
+}
+export interface McpTestResult { ok: boolean; server_name: string; latency_ms: number; tools: McpToolSpec[] }
+export interface ToolCall {
+  turn_id: string; call_id: string; tool_name: string; server_name: string;
+  status: "running" | "done" | "error"; summary?: string; duration_ms?: number;
+}
+
 export function normalizeModelBaseUrl(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) throw new Error("请填写模型接口地址。");
@@ -142,6 +171,13 @@ export const api = {
   request,
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) => request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) }),
+  getMcpPresets: () => request<{ presets: McpPreset[] }>("/api/v1/mcp/presets"),
+  getMcpServers: () => request<{ servers: McpServer[]; builtin_tools: McpToolSpec[] }>("/api/v1/mcp/servers"),
+  createMcpServer: (body: McpServerInput) => request<McpServer>("/api/v1/mcp/servers", { method: "POST", body: JSON.stringify(body) }),
+  updateMcpServer: (id: string, body: McpServerUpdate) => request<McpServer>(`/api/v1/mcp/servers/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(body) }),
+  deleteMcpServer: (id: string) => request<{ deleted: boolean; id: string }>(`/api/v1/mcp/servers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testMcpServer: (body: McpServerUpdate & { server_id?: string }) => request<McpTestResult>("/api/v1/mcp/servers/test", { method: "POST", body: JSON.stringify(body) }),
+  getMcpTools: (refresh = true) => request<{ tools: McpToolSpec[]; errors: Array<{ server_id: string; server_name: string; detail: string }> }>(`/api/v1/mcp/tools?refresh=${refresh}`),
   testChatProvider: async (body: ChatProviderUpdate): Promise<{ ok: true; model: string }> => {
     const result = await request<unknown>("/api/v1/config/providers/chat/test", {
       method: "POST",

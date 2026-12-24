@@ -36,6 +36,7 @@ import {
   type SavedChatConfig,
 } from "../api/configHelpers";
 import { useAppStore } from "../stores/appStore";
+import { McpSettingsPanel } from "../components/McpSettingsPanel";
 import "./SettingsPage.css";
 
 const otherSlots = ["vision", "memory", "embedding", "tts", "stt", "tmdb", "douban"] as const;
@@ -1113,6 +1114,7 @@ export function SettingsPage() {
               </button>
             </div>
           </section>
+          <McpSettingsPanel serviceConnected={serviceStatus === "connected" && !serviceBusy} />
         </main>
 
         <aside className="settings-side">

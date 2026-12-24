@@ -9,7 +9,15 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from app.llm.router import LLMClient, ModelRouter, SlotConfig, SlotNotConfigured
+from app.llm.router import (
+    LLMClient,
+    ModelRouter,
+    SlotConfig,
+    SlotNotConfigured,
+    ToolCall,
+    ToolCallingUnsupported,
+    ToolTurnResponse,
+)
 
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _CHAT_COMPLETIONS_SUFFIX = "/chat/completions"
@@ -256,6 +264,74 @@ class OpenAICompatClient(LLMClient):
         if not isinstance(content, str):
             raise RuntimeError("Provider returned malformed completion payload")
         return content
+
+    async def complete_with_tools(
+        self,
+        slot: str,
+        messages: list[dict],
+        tools: list[dict],
+        *,
+        tool_choice: str = "auto",
+    ) -> ToolTurnResponse:
+        cfg = self.router.get_slot(slot)
+        body = {
+            **cfg.options,
+            "model": cfg.model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "stream": False,
+        }
+        async with self._http() as client:
+            response = await client.post(
+                self._endpoint(cfg, _CHAT_COMPLETIONS_SUFFIX),
+                headers=self._headers(cfg),
+                json=body,
+            )
+        if response.status_code in (400, 404, 422, 501):
+            raise ToolCallingUnsupported(f"Provider returned HTTP {response.status_code} for tool calling")
+        response.raise_for_status()
+        try:
+            result = response.json()
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError("Provider returned malformed JSON payload") from exc
+        if isinstance(result, dict) and result.get("error") is not None:
+            raise ToolCallingUnsupported("Provider reported an error for tool calling")
+        choices = result.get("choices") if isinstance(result, dict) else None
+        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        if not isinstance(message, dict):
+            raise RuntimeError("Provider returned malformed completion payload")
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        raw_calls = message.get("tool_calls")
+        parsed_calls: list[ToolCall] = []
+        if isinstance(raw_calls, list):
+            for idx, item in enumerate(raw_calls):
+                if not isinstance(item, dict):
+                    continue
+                fn = item.get("function")
+                if not isinstance(fn, dict):
+                    continue
+                name = fn.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                raw_args = fn.get("arguments", "{}")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                elif isinstance(raw_args, str):
+                    try:
+                        decoded = json.loads(raw_args) if raw_args.strip() else {}
+                        args = decoded if isinstance(decoded, dict) else {}
+                    except (ValueError, TypeError):
+                        args = {}
+                else:
+                    args = {}
+                call_id = item.get("id")
+                call_id_str = call_id if isinstance(call_id, str) and call_id.strip() else f"call_{idx}"
+                parsed_calls.append(ToolCall(id=call_id_str, name=name.strip(), arguments=args))
+        if not parsed_calls and not content:
+            raise ToolCallingUnsupported("Provider returned neither content nor tool calls")
+        return ToolTurnResponse(content=content, tool_calls=tuple(parsed_calls))
 
     async def embed(self, text: str) -> list[float] | None:
         try:

@@ -22,6 +22,7 @@ class _ChatPayload(BaseModel):
     text: str = Field(min_length=1)
     request_tts: bool = False
     episode_progress: dict | str | None = None
+    use_tools: bool = Field(default=True, strict=True)
 
 
 class _InterruptPayload(BaseModel):
@@ -100,6 +101,7 @@ async def companion_session(websocket: WebSocket, persona_id: str) -> None:
                 payload.text,
                 request_tts=payload.request_tts,
                 episode_progress=payload.episode_progress,
+                use_tools=payload.use_tools,
                 emit=emit_turn,
                 cancel_event=turn.cancel,
                 turn_id=turn.id,

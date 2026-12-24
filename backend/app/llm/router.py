@@ -22,6 +22,23 @@ class LLMClient(Protocol):
     async def embed(self, text: str) -> list[float] | None: ...
 
 
+class ToolCallingUnsupported(RuntimeError):
+    """Raised when the configured chat gateway rejects or does not support OpenAI tools."""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass(frozen=True)
+class ToolTurnResponse:
+    content: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+
+
 class SlotNotConfigured(ValueError):
     """A valid provider slot has no configuration or fallback."""
 

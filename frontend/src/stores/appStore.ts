@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { configureClient, type AvatarCommand, type Persona } from "../api/client";
+import { configureClient, type AvatarCommand, type Persona, type ToolCall } from "../api/client";
 
 export type ChatRole = "user" | "assistant" | "system" | "danmaku";
 export interface ChatMessage { id: string; role: ChatRole; content: string; emotion?: string; createdAt?: number }
@@ -14,6 +14,11 @@ export interface VerifiedChatModel {
   apiKeyMasked: string;
 }
 export const SETTINGS_STORAGE_KEY = "cine-companion-settings";
+export const TOOLS_ENABLED_STORAGE_KEY = "cinecompanion.tools-enabled";
+
+function readToolsEnabled(): boolean {
+  try { return localStorage.getItem(TOOLS_ENABLED_STORAGE_KEY) !== "false"; } catch { return true; }
+}
 
 export function appendChatDelta(messages: ChatMessage[], turnId: string, delta: string): ChatMessage[] {
   if (!delta) return messages;
@@ -47,6 +52,7 @@ interface AppState {
   page: PageId; personas: Persona[]; activePersonaId: string | null;
   messages: ChatMessage[]; avatarCommand: AvatarCommand; mouthOpen: number;
   connected: boolean; ttsEnabled: boolean; banner: string | null;
+  toolsEnabled: boolean; toolCalls: Record<string, ToolCall[]>;
   setApiSettings: (baseUrl: string, token: string) => void;
   setAuthenticated: (value: boolean | null) => void;
   setServiceInfo: (info: ServiceInfo | null) => void;
@@ -61,6 +67,8 @@ interface AppState {
   setMouthOpen: (value: number) => void;
   setConnected: (value: boolean) => void;
   setTtsEnabled: (value: boolean) => void;
+  setToolsEnabled: (value: boolean) => void;
+  updateToolCall: (call: ToolCall) => void;
   setBanner: (message: string | null) => void;
 }
 
@@ -68,6 +76,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   ...storedSettings, authenticated: null, serviceInfo: null, chatModelVerified: null, page: "companion", personas: [], activePersonaId: null, messages: [],
   avatarCommand: { emotion: "neutral", intensity: 0.45, gesture: "none", look_at: "user", speaking: false },
   mouthOpen: 0, connected: false, ttsEnabled: true, banner: null,
+  toolsEnabled: readToolsEnabled(), toolCalls: {},
   setApiSettings: (baseUrl, token) => {
     const cleanBase = baseUrl.trim().replace(/\/+$/, "");
     const cleanToken = token.trim();
@@ -78,7 +87,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       baseUrl: cleanBase,
       token: cleanToken,
       authenticated: null,
-      ...(switchedHost ? { serviceInfo: null, chatModelVerified: null } : { serviceInfo: state.serviceInfo, chatModelVerified: state.chatModelVerified }),
+      ...(switchedHost ? { serviceInfo: null, chatModelVerified: null, toolCalls: {} } : { serviceInfo: state.serviceInfo, chatModelVerified: state.chatModelVerified }),
     }));
   },
   setAuthenticated: authenticated => set({ authenticated }),
@@ -87,9 +96,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   setPage: page => set({ page }),
   setPersonas: personas => {
     const active = get().activePersonaId;
-    set({ personas, activePersonaId: active && personas.some(persona => persona.id === active) ? active : personas[0]?.id ?? null });
+    const nextActive = active && personas.some(persona => persona.id === active) ? active : personas[0]?.id ?? null;
+    set({ personas, activePersonaId: nextActive, ...(nextActive !== active ? { messages: [], toolCalls: {} } : {}) });
   },
-  selectPersona: activePersonaId => set({ activePersonaId, messages: [] }),
+  selectPersona: activePersonaId => set({ activePersonaId, messages: [], toolCalls: {} }),
   appendMessage: message => set(state => ({ messages: [...state.messages, message] })),
   appendDelta: (turnId, delta) => set(state => ({ messages: appendChatDelta(state.messages, turnId, delta) })),
   finishTurn: (turnId, text, emotion) => set(state => {
@@ -101,5 +111,28 @@ export const useAppStore = create<AppState>((set, get) => ({
   setMouthOpen: value => set({ mouthOpen: Math.max(0, Math.min(1, value)) }),
   setConnected: connected => set({ connected }),
   setTtsEnabled: ttsEnabled => set({ ttsEnabled }),
+  setToolsEnabled: toolsEnabled => {
+    try { localStorage.setItem(TOOLS_ENABLED_STORAGE_KEY, String(toolsEnabled)); } catch { /* storage is optional; no tool data or secrets are persisted */ }
+    set({ toolsEnabled });
+  },
+  updateToolCall: call => {
+    if (!call || typeof call.turn_id !== "string" || !call.turn_id || typeof call.call_id !== "string" || !call.call_id
+      || typeof call.tool_name !== "string" || typeof call.server_name !== "string"
+      || !["running", "done", "error"].includes(call.status)) return;
+    set(state => {
+      const previous = state.toolCalls[call.turn_id] ?? [];
+      const index = previous.findIndex(item => item.call_id === call.call_id);
+      if (index >= 0 && previous[index].status !== "running" && call.status === "running") return state;
+      const nextCall: ToolCall = {
+        ...previous[index], turn_id: call.turn_id, call_id: call.call_id, tool_name: call.tool_name,
+        server_name: call.server_name, status: call.status,
+        ...(typeof call.summary === "string" ? { summary: call.summary } : {}),
+        ...(typeof call.duration_ms === "number" && Number.isFinite(call.duration_ms) ? { duration_ms: Math.max(0, call.duration_ms) } : {}),
+      };
+      const calls = index < 0 ? [...previous, nextCall] : previous.map((item, i) => i === index ? nextCall : item);
+      const entries = Object.entries(state.toolCalls).filter(([turnId]) => turnId !== call.turn_id);
+      return { toolCalls: Object.fromEntries([...entries, [call.turn_id, calls.slice(-12)]].slice(-24)) };
+    });
+  },
   setBanner: banner => set({ banner }),
 }));

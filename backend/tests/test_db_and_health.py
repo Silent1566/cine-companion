@@ -257,6 +257,22 @@ def test_auth_requires_exact_bearer_header(tmp_path: Path) -> None:
             assert response.status_code == 401
 
 
+def test_main_app_wires_mcp_health_auth_and_orchestrator(tmp_path: Path) -> None:
+    app = create_app(Settings(data_dir=tmp_path, api_token="mcp-secret"))
+    assert app.state.chat_orchestrator.tool_manager is app.state.mcp_manager
+    with TestClient(app) as client:
+        health = client.get("/api/v1/health").json()
+        assert health["capabilities"]["tools_ready"] is True
+        assert health["capabilities"]["mcp_enabled_count"] == 0
+        assert client.get("/api/v1/mcp/presets").status_code == 401
+        authed = client.get(
+            "/api/v1/mcp/presets",
+            headers={"Authorization": "Bearer mcp-secret"},
+        )
+        assert authed.status_code == 200
+        assert any(p["id"] == "dsh-free-search" for p in authed.json()["presets"])
+
+
 def test_ws_query_and_header_tokens() -> None:
     settings = Settings(api_token="expected")
     assert verify_ws_token("expected", settings)

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { api, buildAuthHeaders, buildAvatarFileUrl, buildWsUrl, configureClient, createWsEnvelope, normalizeModelBaseUrl } from "./client";
-import { appendChatDelta, applyAvatarCommand, type ChatMessage } from "../stores/appStore";
+import { appendChatDelta, applyAvatarCommand, useAppStore, type ChatMessage } from "../stores/appStore";
 
 describe("client protocol helpers", () => {
   it("normalizes model endpoints without changing custom path prefixes", () => {
@@ -48,12 +48,50 @@ describe("client protocol helpers", () => {
   });
 
   it("creates the backend WebSocket envelope shape", () => {
-    expect(createWsEnvelope("chat.send", { text: "晚上好" }, "turn-1", 42)).toEqual({
+    expect(createWsEnvelope("chat.send", { text: "晚上好", request_tts: true, episode_progress: null, use_tools: true }, "turn-1", 42)).toEqual({
       type: "chat.send",
       id: "turn-1",
       ts: 42,
-      payload: { text: "晚上好" },
+      payload: { text: "晚上好", request_tts: true, episode_progress: null, use_tools: true },
     });
+  });
+
+  it("calls the MCP preset, server, test, delete and tool endpoints", async () => {
+    configureClient("", "");
+    const originalFetch = globalThis.fetch;
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+    globalThis.fetch = vi.fn(async (input, init) => {
+      requests.push({ url: String(input), method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      const url = String(input);
+      const data = url.endsWith("/presets") ? { presets: [] }
+        : url.endsWith("/servers/test") ? { ok: true, server_name: "搜索", latency_ms: 20, tools: [] }
+          : url.includes("/tools?") ? { tools: [], errors: [] }
+            : url.endsWith("/servers") && (init?.method ?? "GET") === "GET" ? { servers: [], builtin_tools: [] }
+              : url.includes("/servers") && init?.method === "DELETE" ? { deleted: true, id: "s1" }
+                : { id: "s1", name: "搜索", transport: "stdio", enabled: true };
+      return new Response(JSON.stringify(data), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    try {
+      await api.getMcpPresets();
+      await api.getMcpServers();
+      await api.createMcpServer({ name: "搜索", transport: "stdio", command: "node", args: [] });
+      await api.updateMcpServer("s1", { name: "搜索", transport: "stdio", enabled: false });
+      await api.testMcpServer({ name: "搜索", transport: "stdio", command: "node", args: [], server_id: "s1" });
+      await api.deleteMcpServer("s1");
+      await api.getMcpTools(true);
+      expect(requests.map(item => [item.method, item.url])).toEqual([
+        ["GET", "/api/v1/mcp/presets"],
+        ["GET", "/api/v1/mcp/servers"],
+        ["POST", "/api/v1/mcp/servers"],
+        ["PUT", "/api/v1/mcp/servers/s1"],
+        ["POST", "/api/v1/mcp/servers/test"],
+        ["DELETE", "/api/v1/mcp/servers/s1"],
+        ["GET", "/api/v1/mcp/tools?refresh=true"],
+      ]);
+      expect(requests[4].body).toMatchObject({ server_id: "s1" });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("merges streamed deltas into their assistant turn", () => {
@@ -69,6 +107,16 @@ describe("client protocol helpers", () => {
     })).toEqual({
       emotion: "amused", intensity: 1, gesture: "nod", look_at: "screen", speaking: true,
     });
+  });
+
+  it("tracks tool-call status per assistant turn", () => {
+    const before = useAppStore.getState();
+    try {
+      before.updateToolCall({ turn_id: "t1", call_id: "c1", tool_name: "search", server_name: "搜索", status: "running" });
+      before.updateToolCall({ turn_id: "t1", call_id: "c1", tool_name: "search", server_name: "搜索", status: "done", duration_ms: 400 });
+      expect(useAppStore.getState().toolCalls["t1"]).toHaveLength(1);
+      expect(useAppStore.getState().toolCalls["t1"][0].status).toBe("done");
+    } finally { useAppStore.setState(before, true); }
   });
 
   it("validates runtime ok===true and non-empty model in api.testChatProvider", async () => {
