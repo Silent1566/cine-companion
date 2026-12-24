@@ -1,14 +1,34 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, AudioLines, Check, ChevronDown, Mic, MicOff, Plus, Send, Settings2, Sparkles, Square, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, Mic, MicOff, Plus, Send, Settings2, Sparkles, Square, Volume2, VolumeX, X } from "lucide-react";
 import { api, buildWsUrl, createWsEnvelope, type AvatarAsset, type AvatarCommand, type Persona, type WsEnvelope } from "../api/client";
 import { AvatarStage } from "../avatar/AvatarStage";
+import { BuiltinPortraitStage } from "../avatar/BuiltinPortraitStage";
+import { BUILTIN_PORTRAIT_ORDER, formatAssetOptionLabel, getBuiltinMetaByAssetId } from "../avatar/portraitRegistry";
 import { useAppStore } from "../stores/appStore";
 import { AudioPlayer } from "../voice/AudioPlayer";
 import { SpeechInput } from "../voice/SpeechInput";
 
 interface ChatPayload { text?: string; full_text?: string; turn_id?: string; delta?: string; emotion?: AvatarCommand["emotion"]; }
-interface PersonaDraft { name: string; tagline: string; system_persona: string; speaking_style: string; watch_chattiness: Persona["watch_chattiness"]; user_nickname: string; tts_voice: string }
-const emptyDraft: PersonaDraft = { name: "", tagline: "", system_persona: "", speaking_style: "", watch_chattiness: "balanced", user_nickname: "", tts_voice: "zh-CN-XiaoxiaoNeural" };
+interface PersonaDraft {
+  name: string;
+  tagline: string;
+  system_persona: string;
+  speaking_style: string;
+  watch_chattiness: Persona["watch_chattiness"];
+  user_nickname: string;
+  avatar_asset_id: string;
+  tts_voice: string;
+}
+const emptyDraft: PersonaDraft = {
+  name: "",
+  tagline: "",
+  system_persona: "",
+  speaking_style: "",
+  watch_chattiness: "balanced",
+  user_nickname: "",
+  avatar_asset_id: "builtin-default-3d",
+  tts_voice: "zh-CN-XiaoxiaoNeural",
+};
 const makeId = (): string => typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
 export function CompanionStagePage() {
@@ -32,6 +52,30 @@ export function CompanionStagePage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const activePersona = useMemo(() => personas.find(persona => persona.id === activePersonaId) ?? null, [personas, activePersonaId]);
   const activeAvatar = useMemo(() => assets.find(asset => asset.id === activePersona?.avatar_asset_id) ?? null, [assets, activePersona?.avatar_asset_id]);
+  const builtinShortcuts = useMemo(
+    () => BUILTIN_PORTRAIT_ORDER.flatMap(meta => {
+      const persona = personas.find(item => item.id === meta.defaultPersonaId);
+      return persona ? [{ persona, meta }] : [];
+    }),
+    [personas],
+  );
+  const activeTagline = useMemo(() => {
+    if (!activePersona) return "";
+    if (activePersona.tagline?.trim()) return activePersona.tagline.trim();
+    const isBuiltinCast = builtinShortcuts.some(item => item.persona.id === activePersona.id);
+    return isBuiltinCast ? getBuiltinMetaByAssetId(activePersona.avatar_asset_id).subtitle : "";
+  }, [activePersona, builtinShortcuts]);
+  const avatarOptions = useMemo<AvatarAsset[]>(() => {
+    if (assets.length > 0) return assets;
+    return BUILTIN_PORTRAIT_ORDER.map(meta => ({
+      id: meta.assetId,
+      name: meta.stageTitle,
+      format: "builtin_procedural" as const,
+      entry_path: "",
+      is_builtin: true,
+      expression_map: {},
+    }));
+  }, [assets]);
 
   useEffect(() => {
     let alive = true;
@@ -96,7 +140,17 @@ export function CompanionStagePage() {
 
   function openCreatePersona(): void { setPersonaDraft(emptyDraft); setEditingPersona(false); setShowPersonaForm(true); }
   function openEditPersona(): void {
-    if (!activePersona) return; setPersonaDraft({ name: activePersona.name, tagline: activePersona.tagline ?? "", system_persona: activePersona.system_persona ?? "", speaking_style: activePersona.speaking_style ?? "", watch_chattiness: activePersona.watch_chattiness ?? "balanced", user_nickname: activePersona.user_nickname ?? "", tts_voice: activePersona.tts_voice ?? "zh-CN-XiaoxiaoNeural" });
+    if (!activePersona) return;
+    setPersonaDraft({
+      name: activePersona.name,
+      tagline: activePersona.tagline ?? "",
+      system_persona: activePersona.system_persona ?? "",
+      speaking_style: activePersona.speaking_style ?? "",
+      watch_chattiness: activePersona.watch_chattiness ?? "balanced",
+      user_nickname: activePersona.user_nickname ?? "",
+      avatar_asset_id: activePersona.avatar_asset_id ?? "builtin-default-3d",
+      tts_voice: activePersona.tts_voice ?? "zh-CN-XiaoxiaoNeural",
+    });
     setEditingPersona(true); setShowPersonaForm(true);
   }
   async function savePersona(event: FormEvent): Promise<void> {
@@ -112,14 +166,48 @@ export function CompanionStagePage() {
     {banner && <div className="notice notice-error" role="alert"><span>{banner}</span><button type="button" onClick={() => setBanner(null)} aria-label="关闭提示"><X size={14} /></button></div>}
     <div className="companion-grid">
       <div className="companion-left">
+        {builtinShortcuts.length > 0 && (
+          <section className="cast-switcher-section" aria-label="快速切换内置影伴">
+            <div className="cast-switcher-grid">
+              {builtinShortcuts.map(({ persona, meta }) => {
+                const isActive = activePersonaId === persona.id;
+                const assignedAsset = assets.find(item => item.id === persona.avatar_asset_id) ?? null;
+                const badgeMeta = getBuiltinMetaByAssetId(persona.avatar_asset_id);
+                const roleBadge = assignedAsset && assignedAsset.format !== "builtin_procedural"
+                  ? (assignedAsset.format === "vrm" ? "VRM" : "2D")
+                  : badgeMeta.roleTag;
+                return (
+                  <button
+                    key={persona.id}
+                    type="button"
+                    className={isActive ? "cast-card is-active" : "cast-card"}
+                    aria-pressed={isActive}
+                    onClick={() => selectPersona(persona.id)}
+                  >
+                    <span className="cast-card-avatar">
+                      <BuiltinPortraitStage assetId={persona.avatar_asset_id} mode="thumb" />
+                    </span>
+                    <span className="cast-card-meta">
+                      <span className="cast-card-name-row">
+                        <strong className="cast-card-name">{persona.name}</strong>
+                        <span className="cast-card-tag">{roleBadge}</span>
+                      </span>
+                      <small className="cast-card-sub">{persona.tagline || badgeMeta.subtitle}</small>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
         <section className="persona-bar"><label htmlFor="persona-select">当前影伴</label><div className="persona-select-wrap"><select id="persona-select" value={activePersonaId ?? ""} onChange={event => selectPersona(event.target.value)}><option value="" disabled>选择一位影伴</option>{personas.map(persona => <option key={persona.id} value={persona.id}>{persona.name}</option>)}</select><ChevronDown size={15} /></div><button className="icon-button" onClick={openEditPersona} disabled={!activePersona} aria-label="编辑影伴"><Settings2 size={17} /></button><button className="icon-button add-persona" onClick={openCreatePersona} aria-label="创建影伴"><Plus size={17} /></button></section>
-        {activePersona?.tagline && <p className="persona-tagline">{activePersona.tagline}</p>}
-        {showPersonaForm && <form className="persona-form panel" onSubmit={savePersona}><div className="inline-heading"><h2>{editingPersona ? "调整影伴设定" : "创建一位新影伴"}</h2><button type="button" className="text-button" onClick={() => setShowPersonaForm(false)}>收起</button></div><div className="form-grid"><label>名字<input required maxLength={120} value={personaDraft.name} onChange={event => setPersonaDraft({ ...personaDraft, name: event.target.value })} placeholder="比如：林间" /></label><label>称呼你<input value={personaDraft.user_nickname} onChange={event => setPersonaDraft({ ...personaDraft, user_nickname: event.target.value })} placeholder="怎么叫你" /></label><label className="wide">一句话印象<input value={personaDraft.tagline} onChange={event => setPersonaDraft({ ...personaDraft, tagline: event.target.value })} placeholder="一个会记得片尾曲的人" /></label><label>陪看节奏<select value={personaDraft.watch_chattiness} onChange={event => setPersonaDraft({ ...personaDraft, watch_chattiness: event.target.value as PersonaDraft["watch_chattiness"] })}><option value="quiet">安静陪伴</option><option value="balanced">自然交流</option><option value="chatty">热闹一点</option></select></label><label>语音音色<input value={personaDraft.tts_voice} onChange={event => setPersonaDraft({ ...personaDraft, tts_voice: event.target.value })} /></label><label className="wide">性格与影评口味<textarea rows={2} value={personaDraft.system_persona} onChange={event => setPersonaDraft({ ...personaDraft, system_persona: event.target.value })} placeholder="喜欢的叙事、会避开的套路……" /></label></div><button className="button button-primary" disabled={savingPersona}><Check size={16} />{savingPersona ? "保存中…" : "保存设定"}</button></form>}
-        <AvatarStage asset={activeAvatar} baseUrl={baseUrl} token={token} command={command} mouthOpen={mouthOpen} onError={message => setSpeechNotice(message)} />
+        {activeTagline && <p className="persona-tagline">{activeTagline}</p>}
+        {showPersonaForm && <form className="persona-form panel" onSubmit={savePersona}><div className="inline-heading"><h2>{editingPersona ? "调整影伴设定" : "创建一位新影伴"}</h2><button type="button" className="text-button" onClick={() => setShowPersonaForm(false)}>收起</button></div><div className="form-grid"><label>名字<input required maxLength={120} value={personaDraft.name} onChange={event => setPersonaDraft({ ...personaDraft, name: event.target.value })} placeholder="比如：林间" /></label><label>称呼你<input value={personaDraft.user_nickname} onChange={event => setPersonaDraft({ ...personaDraft, user_nickname: event.target.value })} placeholder="怎么叫你" /></label><label className="wide">一句话印象<input value={personaDraft.tagline} onChange={event => setPersonaDraft({ ...personaDraft, tagline: event.target.value })} placeholder="一个会记得片尾曲的人" /></label><label>陪看节奏<select value={personaDraft.watch_chattiness} onChange={event => setPersonaDraft({ ...personaDraft, watch_chattiness: event.target.value as PersonaDraft["watch_chattiness"] })}><option value="quiet">安静陪伴</option><option value="balanced">自然交流</option><option value="chatty">热闹一点</option></select></label><label>形象外观<select value={personaDraft.avatar_asset_id} onChange={event => setPersonaDraft({ ...personaDraft, avatar_asset_id: event.target.value })}>{avatarOptions.map(asset => <option key={asset.id} value={asset.id}>{formatAssetOptionLabel(asset)}</option>)}</select></label><label className="wide">语音音色<input value={personaDraft.tts_voice} onChange={event => setPersonaDraft({ ...personaDraft, tts_voice: event.target.value })} /></label><label className="wide">性格与影评口味<textarea rows={2} value={personaDraft.system_persona} onChange={event => setPersonaDraft({ ...personaDraft, system_persona: event.target.value })} placeholder="喜欢的叙事、会避开的套路……" /></label></div><button className="button button-primary" disabled={savingPersona}><Check size={16} />{savingPersona ? "保存中…" : "保存设定"}</button></form>}
+        <AvatarStage asset={activeAvatar} fallbackAssetId={activePersona?.avatar_asset_id} baseUrl={baseUrl} token={token} command={command} mouthOpen={mouthOpen} onError={message => setSpeechNotice(message)} />
         <div className="episode-progress"><span className="episode-title">陪看进度 <small>防剧透提示</small></span><div className="episode-fields"><input aria-label="剧名" value={episode.title} onChange={event => setEpisode({ ...episode, title: event.target.value })} placeholder="剧名 / 电影名" /><input aria-label="季" value={episode.season} onChange={event => setEpisode({ ...episode, season: event.target.value })} placeholder="季" inputMode="numeric" /><input aria-label="集" value={episode.episode} onChange={event => setEpisode({ ...episode, episode: event.target.value })} placeholder="集" inputMode="numeric" /></div><span className="episode-hint">只记录你当前看到的位置</span></div>
       </div>
       <section className="conversation-panel panel"><div className="conversation-heading"><div><h2>对话</h2><p>{activePersona ? `和 ${activePersona.name} 的这一刻` : "先挑一位影伴，开始今晚的谈话"}</p></div><button className={ttsEnabled ? "sound-toggle is-on" : "sound-toggle"} onClick={() => setTtsEnabled(!ttsEnabled)} title={ttsEnabled ? "关闭语音回复" : "开启语音回复"}>{ttsEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}<span>语音回复</span></button></div>
-        <div className="chat-scroll">{messages.length === 0 ? <div className="chat-empty"><span className="empty-mark"><Sparkles size={19} /></span><h3>对话从一个小问题开始</h3><p>聊聊刚看完的片子，或者告诉她今晚的心情。</p>{!activePersona && <button className="text-button" onClick={openCreatePersona}>创建第一位影伴 <ArrowRight size={13} /></button>}</div> : messages.map((message, index) => <article key={`${message.id}-${index}`} className={`chat-message ${message.role === "user" ? "from-user" : "from-companion"}`}><span className="chat-speaker">{message.role === "user" ? "我" : activePersona?.name ?? "影伴"}</span><p>{message.content || <span className="typing-dots">正在想一想…</span>}</p></article>)}<div ref={messagesEndRef} /></div>
+        <div className="chat-scroll">{messages.length === 0 ? <div className="chat-empty"><span className="empty-mark"><Sparkles size={19} /></span><h3>对话从一个小问题开始</h3><p>聊聊刚看完的片子，或者说说今晚的心情。</p>{!activePersona && <button className="text-button" onClick={openCreatePersona}>创建第一位影伴 <ArrowRight size={13} /></button>}</div> : messages.map((message, index) => <article key={`${message.id}-${index}`} className={`chat-message ${message.role === "user" ? "from-user" : "from-companion"}`}><span className="chat-speaker">{message.role === "user" ? "我" : activePersona?.name ?? "影伴"}</span><p>{message.content || <span className="typing-dots">正在想一想…</span>}</p></article>)}<div ref={messagesEndRef} /></div>
         {speechNotice && <div className="speech-notice" role="status">{speechNotice}</div>}
         <form className="chat-composer" onSubmit={sendMessage}><textarea value={draft} onChange={event => setDraft(event.target.value)} placeholder="写一句，或按住麦克风说出来…" aria-label="输入消息" rows={2} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendMessage(); } }} /><div className="composer-actions"><div><button type="button" className={listening || recording ? "icon-button mic-active" : "icon-button"} onClick={toggleMic} aria-label={listening || recording ? "停止录音" : "开始语音输入"}>{listening || recording ? <MicOff size={17} /> : <Mic size={17} />}</button><button type="button" className="icon-button interrupt-button" onClick={interrupt} disabled={!connected} aria-label="打断语音"><Square size={14} /></button><span className="composer-hint">Enter 发送 · Shift+Enter 换行</span></div><button className="button button-primary send-button" disabled={!draft.trim() || !connected}><Send size={15} />发送</button></div></form>
       </section>

@@ -4,6 +4,16 @@ import { configureClient, type AvatarCommand, type Persona } from "../api/client
 export type ChatRole = "user" | "assistant" | "system" | "danmaku";
 export interface ChatMessage { id: string; role: ChatRole; content: string; emotion?: string; createdAt?: number }
 export type PageId = "companion" | "cine" | "memories" | "settings";
+export interface ServiceInfo { version: string; authRequired: boolean; chatConfigured: boolean }
+export interface VerifiedChatModel {
+  serviceBaseUrl: string;
+  provider: string;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+}
+export const SETTINGS_STORAGE_KEY = "cine-companion-settings";
 
 export function appendChatDelta(messages: ChatMessage[], turnId: string, delta: string): ChatMessage[] {
   if (!delta) return messages;
@@ -18,8 +28,13 @@ export function applyAvatarCommand(command: AvatarCommand): AvatarCommand {
 
 function readStoredSettings(): { baseUrl: string; token: string } {
   try {
-    const saved = localStorage.getItem("cine-companion-settings");
-    if (saved) { const value = JSON.parse(saved) as { baseUrl?: string; token?: string }; return { baseUrl: value.baseUrl ?? "", token: value.token ?? "" }; }
+    const saved = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (saved) {
+      const value = JSON.parse(saved) as { baseUrl?: unknown; token?: unknown };
+      const baseUrl = typeof value.baseUrl === "string" ? value.baseUrl.trim().replace(/\/+$/, "") : "";
+      const token = typeof value.token === "string" ? value.token.trim() : "";
+      return { baseUrl, token };
+    }
   } catch { /* storage is optional */ }
   return { baseUrl: "", token: "" };
 }
@@ -28,11 +43,14 @@ configureClient(storedSettings.baseUrl, storedSettings.token);
 
 interface AppState {
   baseUrl: string; token: string; authenticated: boolean | null;
+  serviceInfo: ServiceInfo | null; chatModelVerified: VerifiedChatModel | null;
   page: PageId; personas: Persona[]; activePersonaId: string | null;
   messages: ChatMessage[]; avatarCommand: AvatarCommand; mouthOpen: number;
   connected: boolean; ttsEnabled: boolean; banner: string | null;
   setApiSettings: (baseUrl: string, token: string) => void;
   setAuthenticated: (value: boolean | null) => void;
+  setServiceInfo: (info: ServiceInfo | null) => void;
+  setChatModelVerified: (info: VerifiedChatModel | null) => void;
   setPage: (page: PageId) => void;
   setPersonas: (personas: Persona[]) => void;
   selectPersona: (id: string) => void;
@@ -47,15 +65,25 @@ interface AppState {
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
-  ...storedSettings, authenticated: null, page: "companion", personas: [], activePersonaId: null, messages: [],
+  ...storedSettings, authenticated: null, serviceInfo: null, chatModelVerified: null, page: "companion", personas: [], activePersonaId: null, messages: [],
   avatarCommand: { emotion: "neutral", intensity: 0.45, gesture: "none", look_at: "user", speaking: false },
   mouthOpen: 0, connected: false, ttsEnabled: true, banner: null,
   setApiSettings: (baseUrl, token) => {
-    configureClient(baseUrl, token);
-    try { localStorage.setItem("cine-companion-settings", JSON.stringify({ baseUrl, token })); } catch { /* private browsing */ }
-    set({ baseUrl, token, authenticated: null });
+    const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+    const cleanToken = token.trim();
+    const switchedHost = cleanBase !== get().baseUrl;
+    configureClient(cleanBase, cleanToken);
+    try { localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify({ baseUrl: cleanBase, token: cleanToken })); } catch { /* private browsing */ }
+    set(state => ({
+      baseUrl: cleanBase,
+      token: cleanToken,
+      authenticated: null,
+      ...(switchedHost ? { serviceInfo: null, chatModelVerified: null } : { serviceInfo: state.serviceInfo, chatModelVerified: state.chatModelVerified }),
+    }));
   },
   setAuthenticated: authenticated => set({ authenticated }),
+  setServiceInfo: serviceInfo => set({ serviceInfo }),
+  setChatModelVerified: chatModelVerified => set({ chatModelVerified }),
   setPage: page => set({ page }),
   setPersonas: personas => {
     const active = get().activePersonaId;

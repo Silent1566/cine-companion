@@ -57,6 +57,29 @@ export interface ProviderConfig {
   api_key_masked?: string; has_api_key?: boolean; options?: Record<string, unknown> | null;
 }
 
+export interface ChatProviderUpdate { slot: "chat"; provider: string; base_url: string; model: string; api_key?: string }
+
+export function normalizeModelBaseUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error("请填写模型接口地址。");
+  if (trimmed.includes("?") || trimmed.includes("#")) {
+    throw new Error("模型地址不能包含查询参数或片段（? / #）。");
+  }
+  let url: URL;
+  try { url = new URL(trimmed); } catch { throw new Error("模型地址格式不正确，请填写 http:// 或 https:// 地址。"); }
+  const schemeIndex = trimmed.indexOf("://");
+  const authority = schemeIndex >= 0 ? trimmed.slice(schemeIndex + 3).split("/")[0] : "";
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || authority.includes("@") || url.search || url.hash) {
+    throw new Error("模型地址仅支持 http(s)，且不能包含认证信息、查询参数或片段。");
+  }
+  let path = url.pathname.replace(/\/+$/, "");
+  if (path.toLowerCase().endsWith("/chat/completions")) {
+    path = path.slice(0, -"/chat/completions".length).replace(/\/+$/, "");
+  }
+  if (!path) path = "/v1";
+  return `${url.origin}${path}`;
+}
+
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); this.name = "ApiError"; }
 }
@@ -99,7 +122,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   for (const [name, value] of Object.entries(buildAuthHeaders(clientConfig.token))) headers.set(name, value);
   if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const response = await fetch(`${base}${path.startsWith("/") ? path : `/${path}`}`, { ...init, headers });
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path.startsWith("/") ? path : `/${path}`}`, { ...init, headers });
+  } catch {
+    throw new Error("无法连接到影伴服务，请确认影伴后端正在运行，并检查配置中心的影伴服务地址（默认留空使用同源）。");
+  }
   if (!response.ok) {
     let message = `请求失败（${response.status}）`;
     try { const data = await response.json() as { detail?: string; message?: string }; message = data.detail ?? data.message ?? message; } catch { /* response may be non-JSON */ }
@@ -114,6 +142,22 @@ export const api = {
   request,
   get: <T>(path: string) => request<T>(path),
   post: <T>(path: string, body?: unknown) => request<T>(path, { method: "POST", body: body === undefined ? undefined : JSON.stringify(body) }),
+  testChatProvider: async (body: ChatProviderUpdate): Promise<{ ok: true; model: string }> => {
+    const result = await request<unknown>("/api/v1/config/providers/chat/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (result && typeof result === "object" && !(result instanceof Blob)) {
+      const record = result as Record<string, unknown>;
+      if (record.ok === true && typeof record.model === "string" && record.model.trim()) {
+        return { ok: true, model: record.model.trim() };
+      }
+      if (typeof record.detail === "string" && record.detail.trim()) {
+        throw new Error(record.detail.trim());
+      }
+    }
+    throw new Error("对话模型测试返回异常（未收到有效的 ok 与 model 字段），请检查影伴服务与模型接口配置。");
+  },
   put: <T>(path: string, body: unknown) => request<T>(path, { method: "PUT", body: JSON.stringify(body) }),
   patch: <T>(path: string, body: unknown) => request<T>(path, { method: "PATCH", body: JSON.stringify(body) }),
   delete: <T>(path: string) => request<T>(path, { method: "DELETE" }),

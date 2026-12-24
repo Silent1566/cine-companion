@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
 from app.auth import verify_ws_token
+from app.llm.openai_client import (
+    GatewayTestError,
+    OpenAICompatClient,
+    normalize_openai_base_url,
+)
 from app.llm.router import ModelRouter, SlotConfig
 
 router = APIRouter(prefix="/api/v1")
@@ -30,14 +35,51 @@ class SlotUpdate(BaseModel):
     api_key: SecretStr | None = None
     options: dict | None = None
 
-    def apply(self, current: SlotConfig | None) -> SlotConfig:
+    def apply(self, current: SlotConfig | None, *, require_chat_target: bool = False) -> SlotConfig:
+        provider = self.provider.strip() if self.provider is not None else None
+        if self.provider is not None and not provider:
+            raise HTTPException(status_code=422, detail="模型服务商（provider）不能为空。")
         if current is None:
-            if not self.provider:
-                raise HTTPException(status_code=422, detail="provider is required for a new slot")
-            current = SlotConfig(self.slot, self.provider)
+            if not provider:
+                detail = "请填写模型服务商（例如 openai）。" if require_chat_target else "provider is required for a new slot"
+                raise HTTPException(status_code=422, detail=detail)
+            current = SlotConfig(self.slot, provider)
         values = self.model_dump(exclude_none=True, exclude={"slot", "api_key"})
+        if provider is not None:
+            values["provider"] = provider
+        if self.slot == "chat":
+            if self.model is not None:
+                model = self.model.strip()
+                if require_chat_target and not model:
+                    raise HTTPException(status_code=422, detail="请填写模型名称。")
+                values["model"] = model
+            elif require_chat_target:
+                raise HTTPException(status_code=422, detail="请填写模型名称。")
+            if self.base_url is not None:
+                try:
+                    normalized_target = normalize_openai_base_url(self.base_url)
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from None
+                if self.api_key is None and current.api_key:
+                    try:
+                        saved_target = normalize_openai_base_url(current.base_url) if current.base_url else None
+                    except ValueError:
+                        saved_target = None
+                    if saved_target != normalized_target:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="模型网关地址已更换，不会自动沿用已保存的密钥；请重新输入新地址的 API Key，或显式传入空字符串表示无需密钥。",
+                        )
+                values["base_url"] = normalized_target
+            elif require_chat_target:
+                raise HTTPException(status_code=422, detail="请填写模型网关地址。")
         if self.api_key is not None:
-            values["api_key"] = self.api_key.get_secret_value()
+            raw_key = self.api_key.get_secret_value()
+            if self.slot == "chat":
+                if not raw_key.isascii() or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_key):
+                    raise HTTPException(status_code=422, detail="模型密钥（API Key）格式不正确，不能包含换行或非 ASCII 字符。")
+                raw_key = raw_key.strip()
+            values["api_key"] = raw_key
         return replace(current, **values)
 
 
@@ -85,6 +127,28 @@ async def put_providers(request: Request) -> dict:
         raise HTTPException(status_code=422, detail="Invalid provider configuration") from None
     updates = parsed.slots if isinstance(parsed, SlotUpdates) else [parsed]
     return await run_in_threadpool(_save_slots, request.app.state.model_router, updates)
+
+
+@router.post("/config/providers/chat/test")
+async def test_chat_provider(request: Request) -> dict:
+    try:
+        update = SlotUpdate.model_validate(await request.json())
+    except ValueError:
+        # Redact raw JSON/validation failures so candidate api_key is never echoed.
+        raise HTTPException(status_code=422, detail="对话模型测试配置格式不正确。") from None
+    if update.slot != "chat":
+        raise HTTPException(status_code=422, detail="仅支持测试对话模型（chat）槽位。")
+    current = await run_in_threadpool(request.app.state.model_router.get_configured_slot, "chat")
+    candidate = update.apply(current, require_chat_target=True)
+    llm_client = request.app.state.llm_client
+    tester = llm_client if isinstance(llm_client, OpenAICompatClient) else OpenAICompatClient(request.app.state.model_router)
+    try:
+        model = await tester.test_chat_connection(candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except GatewayTestError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    return {"ok": True, "model": model}
 
 
 @router.post("/voice/tts", response_model=None)

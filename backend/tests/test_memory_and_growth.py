@@ -410,7 +410,9 @@ def test_title_milestones_can_unlock_before_the_relationship_stage(store: Memory
 
 def test_persona_crud_and_index_cleanup(client: TestClient) -> None:
     assert client.get(f"{API}/personas", headers={"Authorization": ""}).status_code == 401
-    assert [row["id"] for row in client.get(f"{API}/personas").json()] == [PERSONA]
+    assert [row["id"] for row in client.get(f"{API}/personas").json()] == [
+        PERSONA, "persona-male", "persona-pet"
+    ]
     created = client.post(f"{API}/personas", json={"name": "阿影", "watch_chattiness": "quiet"})
     assert created.is_success
     persona = created.json()
@@ -424,6 +426,8 @@ def test_persona_crud_and_index_cleanup(client: TestClient) -> None:
     assert client.delete(path).is_success
     assert client.get(path).status_code == 404
     assert client.get(f"{path}/bond").status_code == 404
+    assert client.delete(f"{API}/personas/persona-male").is_success
+    assert client.delete(f"{API}/personas/persona-pet").is_success
     assert client.delete(f"{API}/personas/{PERSONA}").status_code == 400
     with closing(client.app.state.db.connect()) as conn:
         assert conn.execute("SELECT count(*) FROM memories_fts").fetchone()[0] == 0

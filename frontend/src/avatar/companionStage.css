@@ -1,0 +1,289 @@
+/* Dedicated cinema portrait stage & companion selector styling (scoped outside shared styles.css) */
+
+.portrait-stage-shell {
+  border-color: #463f34;
+  background: #1c1c1b;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.24);
+}
+
+.portrait-stage-shell .stage-asset-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: #dec79e;
+}
+
+.portrait-canvas-wrap {
+  position: relative;
+  height: clamp(360px, 45vw, 508px);
+  min-height: 360px;
+  max-height: 508px;
+  background: radial-gradient(ellipse at 50% 34%, #3c3227 0%, #262320 42%, #1b1b1a 78%, #161717 100%);
+}
+
+.portrait-canvas-wrap .stage-cinema-backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 26% 18%, rgba(235, 190, 118, 0.14) 0%, transparent 46%),
+    radial-gradient(circle at 78% 24%, rgba(126, 159, 199, 0.1) 0%, transparent 44%),
+    linear-gradient(180deg, rgba(18, 18, 18, 0.08) 0%, rgba(16, 16, 16, 0) 32%, rgba(14, 14, 14, 0.36) 100%);
+}
+
+.portrait-canvas-wrap .is-hidden-host {
+  pointer-events: none;
+}
+
+.portrait-canvas-wrap .stage-surface-mark {
+  z-index: 3;
+  left: 14px;
+  bottom: 10px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: rgba(20, 20, 19, 0.62);
+  color: #a99b82;
+  letter-spacing: 0.14em;
+}
+
+.builtin-portrait-layer {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+  user-select: none;
+}
+
+.builtin-portrait-layer.is-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  padding: 2px 10px 0;
+}
+
+.builtin-portrait-layer .portrait-svg {
+  width: 100%;
+  height: 100%;
+  max-width: 440px;
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 14px 24px rgba(0, 0, 0, 0.34));
+}
+
+.builtin-portrait-layer.is-thumb .portrait-svg {
+  max-width: none;
+  filter: none;
+}
+
+/* Gentle living cinema motion */
+@keyframes portrait-breathe {
+  0%, 100% { transform: translateY(var(--body-y, 0px)) scaleY(1); }
+  50% { transform: translateY(calc(var(--body-y, 0px) - 2.4px)) scaleY(1.006); }
+}
+
+@keyframes portrait-hair-sway {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(0.75deg); }
+}
+
+@keyframes portrait-tail-sway {
+  0%, 100% { transform: rotate(-4deg); }
+  50% { transform: rotate(5.5deg); }
+}
+
+.builtin-portrait-layer.is-stage .portrait-body-rig {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: portrait-breathe 4.6s ease-in-out infinite;
+}
+
+.builtin-portrait-layer.is-stage .portrait-head-rig {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.builtin-portrait-layer.is-stage .portrait-hair-back {
+  transform-box: fill-box;
+  transform-origin: 50% 15%;
+  animation: portrait-hair-sway 5.6s ease-in-out infinite;
+}
+
+.builtin-portrait-layer.is-stage .portrait-tail-rig {
+  transform-box: fill-box;
+  transform-origin: 18% 88%;
+  animation: portrait-tail-sway var(--tail-speed, 5.2s) ease-in-out infinite;
+}
+
+.builtin-portrait-layer.is-reduced-motion .portrait-body-rig,
+.builtin-portrait-layer.is-reduced-motion .portrait-hair-back,
+.builtin-portrait-layer.is-reduced-motion .portrait-tail-rig {
+  animation: none;
+}
+
+.builtin-portrait-layer.is-reduced-motion .portrait-head-rig {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .builtin-portrait-layer.is-stage .portrait-body-rig,
+  .builtin-portrait-layer.is-stage .portrait-hair-back,
+  .builtin-portrait-layer.is-stage .portrait-tail-rig {
+    animation: none !important;
+  }
+  .builtin-portrait-layer.is-stage .portrait-head-rig {
+    transition: none !important;
+  }
+}
+
+/* Prominent built-in cast quick-switcher on CompanionStagePage */
+.cast-switcher-section {
+  margin-bottom: 10px;
+}
+
+.cast-switcher-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cast-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  padding: 6px 9px 6px 7px;
+  border: 1px solid #393834;
+  border-radius: 11px;
+  background: #1f201f;
+  color: #c8c1b6;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 180ms ease, background 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+}
+
+.cast-card:hover {
+  border-color: #6b5b41;
+  background: #252420;
+  color: #f0e8da;
+}
+
+.cast-card.is-active {
+  border-color: #c59b5c;
+  background: linear-gradient(135deg, #2d271e 0%, #22211e 100%);
+  color: #f6ead4;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
+}
+
+.cast-card-avatar {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  overflow: hidden;
+  border: 1px solid #4d4539;
+  border-radius: 9px;
+  background: radial-gradient(circle at 50% 35%, #3a3127 0%, #1d1d1c 88%);
+}
+
+.cast-card.is-active .cast-card-avatar {
+  border-color: #d7ad6b;
+}
+
+.cast-card-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cast-card-name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cast-card-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #eee6d8;
+}
+
+.cast-card-tag {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(213, 173, 112, 0.14);
+  color: #d9bb86;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.cast-card.is-active .cast-card-tag {
+  background: rgba(213, 173, 112, 0.26);
+  color: #f3d7a0;
+}
+
+.cast-card-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #9f988c;
+  font-size: 10px;
+}
+
+.cast-card.is-active .cast-card-sub {
+  color: #cbbda3;
+}
+
+@media (max-width: 720px) {
+  .portrait-canvas-wrap {
+    height: clamp(326px, 70vw, 388px);
+    min-height: 326px;
+    max-height: 388px;
+  }
+  .cast-switcher-grid {
+    gap: 6px;
+  }
+  .cast-card {
+    padding: 5px 6px;
+    gap: 7px;
+  }
+  .cast-card-avatar {
+    width: 36px;
+    height: 36px;
+    flex-basis: 36px;
+  }
+  .cast-card-sub {
+    display: none;
+  }
+}
+
+@media (max-width: 430px) {
+  .portrait-canvas-wrap {
+    height: clamp(298px, 82vw, 332px);
+    min-height: 298px;
+    max-height: 332px;
+  }
+  .cast-card {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 7px 5px 6px;
+    gap: 5px;
+  }
+  .cast-card-name-row {
+    justify-content: center;
+  }
+}

@@ -84,6 +84,92 @@ def test_reinitialization_preserves_the_seeded_persona(db: Database) -> None:
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_builtin_companions_upgrade_preserves_custom_data_and_isolates_memories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.db.database as database_module
+
+    legacy_migrations = tmp_path / "legacy-migrations"
+    legacy_migrations.mkdir()
+    for name in ("001_initial.sql", "002_media_source_ref.sql"):
+        (legacy_migrations / name).write_text(
+            (MIGRATIONS / name).read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    monkeypatch.setattr(database_module, "MIGRATIONS", legacy_migrations)
+    database = Database(tmp_path / "upgrade.db")
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO avatar_assets(id, name, format, is_builtin) VALUES (?, ?, ?, ?)",
+            ("custom-look", "我的形象", "builtin_procedural", 0),
+        )
+        conn.execute(
+            "UPDATE personas SET name=?, tagline=?, user_nickname=?, avatar_asset_id=?, tts_voice=? "
+            "WHERE id='persona-default'",
+            ("自定义小影", "自定义签名", "昵称", "custom-look", "zh-CN-XiaoxiaoNeural"),
+        )
+        conn.execute(
+            "INSERT INTO provider_configs(slot, provider, model) VALUES ('chat', 'openai_compatible', 'local-model')"
+        )
+        conn.execute(
+            "INSERT INTO memories(id, persona_id, kind, summary) VALUES (?, ?, 'fact', ?)",
+            ("legacy-memory", "persona-default", "保留的小影记忆"),
+        )
+    monkeypatch.setattr(database_module, "MIGRATIONS", MIGRATIONS)
+    database.initialize()
+
+    with closing(database.connect()) as conn, conn:
+        companions = conn.execute(
+            "SELECT p.id, p.name, p.avatar_asset_id, p.tts_voice, a.format "
+            "FROM personas p JOIN avatar_assets a ON a.id=p.avatar_asset_id "
+            "ORDER BY p.created_at, p.id"
+        ).fetchall()
+        assert [(row["id"], row["name"], row["avatar_asset_id"], row["format"])
+                for row in companions] == [
+            ("persona-default", "自定义小影", "custom-look", "builtin_procedural"),
+            ("persona-male", "阿澈", "builtin-male", "builtin_procedural"),
+            ("persona-pet", "栗子", "builtin-pet", "builtin_procedural"),
+        ]
+        assert conn.execute("SELECT name FROM avatar_assets WHERE id='builtin-default-3d'").fetchone()[0] == "小影·程序化形象"
+        assert conn.execute("SELECT model FROM provider_configs WHERE slot='chat'").fetchone()[0] == "local-model"
+        assert conn.execute(
+            "SELECT summary FROM memories WHERE id='legacy-memory' AND persona_id='persona-default'"
+        ).fetchone()[0] == "保留的小影记忆"
+        conn.execute(
+            "INSERT INTO memories(id, persona_id, kind, summary) VALUES (?, ?, 'fact', ?)",
+            ("m-default", "persona-default", "小影的独立记忆"),
+        )
+        conn.execute(
+            "INSERT INTO memories(id, persona_id, kind, summary) VALUES (?, ?, 'fact', ?)",
+            ("m-male", "persona-male", "阿澈的独立记忆"),
+        )
+        assert conn.execute("SELECT persona_id FROM memories WHERE id='m-default'").fetchone()[0] == "persona-default"
+        assert conn.execute("SELECT persona_id FROM memories WHERE id='m-male'").fetchone()[0] == "persona-male"
+
+    database.initialize()
+    with closing(database.connect()) as conn, conn:
+        conn.execute("DELETE FROM personas WHERE id='persona-male'")
+    database.initialize()
+    with closing(database.connect()) as conn:
+        assert conn.execute("SELECT count(*) FROM personas").fetchone()[0] == 2
+
+
+def test_new_database_seeds_three_ordered_independent_companions(db: Database) -> None:
+    with closing(db.connect()) as conn:
+        rows = conn.execute(
+            "SELECT id, name, avatar_asset_id, tts_voice, speaking_style "
+            "FROM personas ORDER BY created_at, id"
+        ).fetchall()
+        assert [(row["id"], row["name"], row["avatar_asset_id"]) for row in rows] == [
+            ("persona-default", "小影", "builtin-default-3d"),
+            ("persona-male", "阿澈", "builtin-male"),
+            ("persona-pet", "栗子", "builtin-pet"),
+        ]
+        assert len({row["tts_voice"] for row in rows}) == 3
+        assert len({row["speaking_style"] for row in rows}) == 3
+        assert conn.execute("SELECT count(*) FROM avatar_assets WHERE is_builtin=1").fetchone()[0] == 3
+
+
 def test_memory_fts_matches_text_and_bigrams_but_not_ids(db: Database) -> None:
     with closing(db.connect()) as conn:
         conn.execute(

@@ -417,3 +417,28 @@ def test_duplicate_batch_slots_are_rejected_without_losing_credentials(provider_
     ]})
     assert response.status_code == 422
     assert provider_api.app.state.model_router.get_slot("chat").api_key == "before-key"
+
+
+@pytest.mark.parametrize(("raw_url", "expected_endpoint"), [
+    ("http://127.0.0.1:8080", "http://127.0.0.1:8080/v1/chat/completions"),
+    ("https://gateway.test/v1/chat/completions/", "https://gateway.test/v1/chat/completions"),
+    ("https://gateway.test/custom/prefix/", "https://gateway.test/custom/prefix/chat/completions"),
+])
+async def test_openai_client_normalizes_chat_endpoints_for_complete_and_stream(
+    router: ModelRouter, raw_url: str, expected_endpoint: str,
+) -> None:
+    router.upsert_slot(SlotConfig("chat", "openai", raw_url, "cine"))
+    seen: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        payload = json.loads(request.content)
+        if payload.get("stream"):
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = OpenAICompatClient(router, http)
+        assert await client.complete("chat", [{"role": "user", "content": "hi"}]) == "ok"
+        assert "".join([c async for c in client.stream("chat", [{"role": "user", "content": "hi"}])]) == "ok"
+    assert seen == [expected_endpoint, expected_endpoint]
