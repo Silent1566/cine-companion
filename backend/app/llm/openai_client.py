@@ -24,13 +24,17 @@ class OpenAICompatClient(LLMClient):
     def _headers(cfg: SlotConfig) -> dict[str, str]:
         return {"Authorization": f"Bearer {cfg.api_key}"} if cfg.api_key else {}
 
-    async def _post(self, cfg: SlotConfig, path: str, body: dict) -> dict:
+    async def _post(self, cfg: SlotConfig, path: str, body: dict) -> object:
         async with self._http() as client:
             response = await client.post(
                 cfg.base_url.rstrip("/") + path, headers=self._headers(cfg), json=body,
             )
             response.raise_for_status()
-            return response.json()
+            try:
+                result = response.json()
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError("Provider returned malformed JSON payload") from exc
+            return result
 
     async def complete(self, slot: str, messages: list[dict], json_mode: bool = False) -> str:
         cfg = self.router.get_slot(slot)
@@ -77,7 +81,10 @@ class OpenAICompatClient(LLMClient):
                     return
                 if not data:
                     continue
-                event = json.loads(data)
+                try:
+                    event = json.loads(data)
+                except (ValueError, TypeError) as exc:
+                    raise RuntimeError("Provider returned malformed stream chunk") from exc
                 if isinstance(event, dict) and "error" in event:
                     raise RuntimeError("Provider reported a streaming error")
                 choices = event.get("choices") if isinstance(event, dict) else None

@@ -354,6 +354,26 @@ async def test_complete_rejects_non_text_provider_content(router: ModelRouter, b
             await OpenAICompatClient(router, http).complete("chat", [])
 
 
+@pytest.mark.parametrize("body", [b"not-json", b"{bad"])
+async def test_complete_rejects_invalid_or_non_object_json(router: ModelRouter, body: bytes) -> None:
+    router.upsert_slot(SlotConfig("chat", "ollama", "http://local/v1", "cine"))
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, content=body))
+    async with httpx.AsyncClient(transport=transport) as http:
+        with pytest.raises(RuntimeError, match="malformed JSON payload"):
+            await OpenAICompatClient(router, http).complete("chat", [])
+
+
+async def test_stream_rejects_invalid_json_event(router: ModelRouter) -> None:
+    router.upsert_slot(SlotConfig("chat", "ollama", "http://local/v1", "cine"))
+    transport = httpx.MockTransport(lambda req: httpx.Response(
+        200, content=b"data: not-json\n\ndata: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    ))
+    async with httpx.AsyncClient(transport=transport) as http:
+        with pytest.raises(RuntimeError, match="malformed stream chunk"):
+            await anext(OpenAICompatClient(router, http).stream("chat", []))
+
+
 async def test_plain_complete_owns_default_http_client(
     router: ModelRouter, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
