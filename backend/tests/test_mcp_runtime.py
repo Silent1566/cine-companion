@@ -746,3 +746,17 @@ def test_windows_batch_shell_metacharacters_are_rejected_without_execution(tmp_p
     with pytest.raises(McpConnectionError) as error:
         _resolve_stdio_executable(str(shim), ['ok&echo hacked'])
     assert error.value.status_code == 422
+
+
+def test_build_stdio_env_injects_writable_npm_cache_and_legacy_peer_deps(tmp_path, monkeypatch):
+    from app.mcp.client import _build_stdio_env
+
+    monkeypatch.setenv('CINE_DATA_DIR', str(tmp_path))
+    env = _build_stdio_env('npx', {})
+    assert env['npm_config_legacy_peer_deps'] == 'true'
+    assert Path(env['npm_config_cache']) == tmp_path / 'mcp-cache' / 'npm'
+    assert (tmp_path / 'mcp-cache' / 'npm').is_dir()
+    assert Path(env['TEMP']) == tmp_path / 'mcp-cache' / 'tmp'
+    custom = _build_stdio_env('npx', {'npm_config_cache': 'D:/my-cache', 'npm_config_legacy_peer_deps': 'false'})
+    assert custom['npm_config_cache'] == 'D:/my-cache'
+    assert custom['npm_config_legacy_peer_deps'] == 'false'

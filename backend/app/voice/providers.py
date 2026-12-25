@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import logging
+import os
+import sys
+import tempfile
 from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Any
 
@@ -14,17 +19,101 @@ from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
 from collections.abc import AsyncIterator
 from app.voice.base import STTProvider, TTSProvider, split_sentences
 
+logger = logging.getLogger(__name__)
+
+_MALE_VOICE_HINTS = ("yunxi", "yunjian", "yunyang", "yunxia", "yunjie", "male")
+_FEMALE_EDGE_FALLBACKS = ("zh-CN-XiaoyiNeural", "zh-CN-XiaoxiaoNeural", "zh-CN-XiaohanNeural")
+_MALE_EDGE_FALLBACKS = ("zh-CN-YunxiNeural", "zh-CN-YunjianNeural", "zh-CN-YunyangNeural")
+
+
+def _edge_voice_candidates(voice: str) -> list[str]:
+    primary = (voice or "zh-CN-XiaoyiNeural").strip() or "zh-CN-XiaoyiNeural"
+    low = primary.lower()
+    pool = _MALE_EDGE_FALLBACKS if any(h in low for h in _MALE_VOICE_HINTS) else _FEMALE_EDGE_FALLBACKS
+    seen: list[str] = []
+    for item in (primary, *pool):
+        if item not in seen:
+            seen.append(item)
+    return seen
+
+
+async def _synthesize_windows_sapi(text: str, voice: str) -> tuple[bytes, str]:
+    """Offline Windows SAPI WAV fallback when Microsoft Edge TTS rejects/blocks the IP."""
+    fd, wav_path = tempfile.mkstemp(prefix="cine_tts_", suffix=".wav")
+    os.close(fd)
+    prefer_male = any(h in (voice or "").lower() for h in _MALE_VOICE_HINTS)
+    script = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$vs = $s.GetInstalledVoices() | Where-Object { $_.Enabled }; "
+        + ("$pick = $vs | Where-Object { $_.VoiceInfo.Name -match 'Kangkang' } | Select-Object -First 1; " if prefer_male else "$pick = $vs | Where-Object { $_.VoiceInfo.Name -match 'Yaoyao|Huihui' } | Select-Object -First 1; ")
+        + "if (-not $pick) { $pick = $vs | Where-Object { $_.VoiceInfo.Culture.Name -like 'zh*' } | Select-Object -First 1 }; "
+        "if ($pick) { $s.SelectVoice($pick.VoiceInfo.Name) }; "
+        "$s.SetOutputToWaveFile($env:CINE_TTS_OUT); "
+        "$s.Speak($env:CINE_TTS_TEXT); "
+        "$s.Dispose()"
+    )
+    env = {**os.environ, "CINE_TTS_OUT": wav_path, "CINE_TTS_TEXT": text}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "powershell", "-NoProfile", "-NonInteractive", "-Command", script,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, env=env,
+        )
+        await asyncio.wait_for(proc.wait(), timeout=15.0)
+        if proc.returncode != 0:
+            raise RuntimeError("Local Windows SAPI synthesis failed")
+        data = await asyncio.to_thread(lambda: open(wav_path, "rb").read())
+        if not data:
+            raise RuntimeError("Local Windows SAPI returned empty audio")
+        return data, "wav"
+    finally:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
 
 class EdgeTTSProvider:
-    def __init__(self, communicator_factory: Any = None) -> None:
+    def __init__(
+        self,
+        communicator_factory: Any = None,
+        *,
+        attempt_timeout: float = 12.0,
+        enable_local_fallback: bool | None = None,
+    ) -> None:
         self.factory = communicator_factory or edge_tts.Communicate
+        self.attempt_timeout = attempt_timeout
+        self.enable_local_fallback = (
+            (communicator_factory is None and sys.platform == "win32")
+            if enable_local_fallback is None else enable_local_fallback
+        )
+
+    async def _synthesize_edge(self, text: str, voice: str) -> bytes:
+        chunks: list[bytes] = []
+        async with asyncio.timeout(self.attempt_timeout):
+            async for item in self.factory(text, voice).stream():
+                if item.get("type") == "audio":
+                    chunks.append(item["data"])
+        audio = b"".join(chunks)
+        if not audio:
+            raise RuntimeError(f"Edge TTS returned no audio for {voice}")
+        return audio
 
     async def synthesize(self, text: str, voice: str) -> tuple[bytes, str]:
-        chunks: list[bytes] = []
-        async for item in self.factory(text, voice).stream():
-            if item.get("type") == "audio":
-                chunks.append(item["data"])
-        return b"".join(chunks), "mp3"
+        last_error: Exception | None = None
+        for candidate in _edge_voice_candidates(voice):
+            try:
+                return await self._synthesize_edge(text, candidate), "mp3"
+            except Exception as exc:
+                last_error = exc
+                logger.warning("Edge TTS failed for voice %s (%s); trying fallback", candidate, type(exc).__name__)
+        if self.enable_local_fallback:
+            try:
+                return await _synthesize_windows_sapi(text, voice)
+            except Exception as sapi_exc:
+                logger.warning("Windows SAPI TTS fallback failed (%s)", type(sapi_exc).__name__)
+        assert last_error is not None
+        raise last_error
 
 
 class _HttpProvider:

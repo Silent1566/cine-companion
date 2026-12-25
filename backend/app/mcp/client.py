@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
@@ -23,6 +24,37 @@ _MAX_TEXT = 12000
 
 def _protocol_error() -> McpConnectionError:
     return McpConnectionError(502, "MCP 服务返回了无效的协议响应，请检查工具名称、参数和服务版本。")
+
+
+def _build_stdio_env(command: str, user_env: dict[str, str]) -> dict[str, str]:
+    """Build subprocess env with writable npm cache and peer-dep compat for npx/npm."""
+    env = {**os.environ, **user_env}
+    stem = Path(command).stem.lower()
+    if stem in ("npx", "npm"):
+        user_keys = {k.lower() for k in user_env}
+        base = Path(os.environ.get("CINE_DATA_DIR") or Path.cwd() / "data") / "mcp-cache"
+        npm_cache = base / "npm"
+        tmp_dir = base / "tmp"
+        try:
+            npm_cache.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            fallback = Path(tempfile.gettempdir()) / "cine-mcp-cache"
+            npm_cache = fallback / "npm"
+            tmp_dir = fallback / "tmp"
+            npm_cache.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+        if "npm_config_cache" not in user_keys:
+            env["npm_config_cache"] = str(npm_cache)
+            env["NPM_CONFIG_CACHE"] = str(npm_cache)
+        if "npm_config_legacy_peer_deps" not in user_keys:
+            env["npm_config_legacy_peer_deps"] = "true"
+            env["NPM_CONFIG_LEGACY_PEER_DEPS"] = "true"
+        if "temp" not in user_keys:
+            env["TEMP"] = str(tmp_dir)
+        if "tmp" not in user_keys:
+            env["TMP"] = str(tmp_dir)
+    return env
 
 
 def _resolve_stdio_executable(command: str, args: tuple[str, ...] | list[str]) -> tuple[str, list[str]]:
@@ -295,9 +327,10 @@ class StdioMcpClient(_McpClient):
     @asynccontextmanager
     async def _connect(self):
         executable, args = _resolve_stdio_executable(self.cfg.command, self.cfg.args)
+        env = _build_stdio_env(self.cfg.command, self.cfg.env)
         process = await asyncio.create_subprocess_exec(
             executable, *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env={**os.environ, **self.cfg.env}, limit=_MAX_FRAME_BYTES,
+            stderr=asyncio.subprocess.DEVNULL, env=env, limit=_MAX_FRAME_BYTES,
         )
         try:
             yield _StdioSession(process)

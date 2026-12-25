@@ -269,6 +269,41 @@ export function McpSettingsPanel({ serviceConnected = true }: { serviceConnected
     finally { if (currentEpoch === epoch.current) setAction(null); }
   }
 
+  async function activatePreset(preset: McpPreset): Promise<void> {
+    if (disabled) return;
+    if (preset.transport !== "stdio") {
+      openDraft(draftFromPreset(preset));
+      setFeedback({ error: false, text: `${preset.name} 预设已填入下方，请填写实际服务地址后测试保存。` });
+      return;
+    }
+    const existing = servers.find(item => item.transport === "stdio" && item.command === preset.command && JSON.stringify(item.args) === JSON.stringify(preset.args));
+    const currentEpoch = epoch.current; setAction(`preset:${preset.id}`); setFeedback({ error: false, text: `正在一键安装并测试 ${preset.name}（首次下载可能需要 10~30 秒）…` }); setTestResult(null);
+    try {
+      let target = existing;
+      if (!target) {
+        target = await api.createMcpServer({
+          name: preset.name, transport: preset.transport, enabled: true, command: preset.command, args: preset.args,
+          url: "", timeout_seconds: preset.timeout_seconds, allowed_tools: preset.allowed_tools, description: preset.description,
+        });
+        if (currentEpoch !== epoch.current) return;
+        setServers(current => [...current, target!]);
+      } else if (!target.enabled) {
+        target = await api.updateMcpServer(target.id, { name: target.name, transport: target.transport, enabled: true });
+        if (currentEpoch !== epoch.current) return;
+        setServers(current => current.map(item => item.id === target!.id ? target! : item));
+      }
+      const result = await api.testMcpServer({ server_id: target.id, name: target.name, transport: target.transport });
+      if (currentEpoch !== epoch.current) return;
+      setDraft(null); setCatalog(null);
+      setTestResult({ ...result, isDraft: false });
+      setFeedback({ error: false, text: `${target.name} 已自动启用并验证可用，共发现 ${result.tools.length} 项完整工具。` });
+    } catch (issue) {
+      if (currentEpoch === epoch.current) setFeedback({ error: true, text: formatMcpError(issue) });
+    } finally {
+      if (currentEpoch === epoch.current) setAction(null);
+    }
+  }
+
   async function refreshTools(): Promise<void> {
     if (disabled) return;
     const currentEpoch = epoch.current; setAction("tools"); setFeedback(null);
@@ -290,7 +325,7 @@ export function McpSettingsPanel({ serviceConnected = true }: { serviceConnected
     <div className="section-title-row"><div><h2 id="mcp-settings-heading"><Globe2 size={18} />外部工具 · MCP</h2><p>让影伴按需查资料、核对影视信息。仅连接你信任的工具服务。</p></div><div className="mcp-row-actions"><button type="button" className="icon-button" aria-label="刷新 MCP 服务列表" disabled={disabled} onClick={() => { setCatalog(null); void reload(epoch.current); }}><RefreshCw size={15} /></button><button type="button" className="button button-secondary" disabled={disabled} onClick={() => openDraft(emptyDraft())}><Plus size={14} />添加服务</button></div></div>
     <div className="mcp-builtin"><ShieldCheck size={15} /><strong>影视片库检索 · TMDB / 豆瓣</strong><span>内置 · 常开</span></div>
     {!serviceConnected && <div className="mcp-feedback" role="note"><AlertTriangle size={15} /><span>影伴服务尚未连接。请先在「影伴服务与鉴权」中连接服务，再管理外部工具。</span></div>}
-    {presets.length > 0 && <div className="mcp-presets"><span className="mcp-hint">从预设开始：一键填好，测试后保存。</span>{presets.map(preset => <button key={preset.id} type="button" className="mcp-preset-button" disabled={disabled} onClick={() => { openDraft(draftFromPreset(preset)); setFeedback({ error: false, text: `${preset.name} 预设已填入下方，可直接测试连接；尚未保存。` }); }}><Plus size={15} /><span>{preset.id.includes("dsh-free-search") || preset.args?.includes("dsh-free-search-mcp") ? "一键添加 DSH 免费联网搜索 (dsh-free-search-mcp)" : `一键添加 ${preset.name}`}<small>{preset.description || "使用推荐配置连接此工具"}</small></span></button>)}</div>}
+    {presets.length > 0 && <div className="mcp-presets"><span className="mcp-hint">内置预设：Stdio 工具点击即一键添加、启用并测试完整工具集；HTTP 服务填入地址后保存。</span>{presets.map(preset => <button key={preset.id} type="button" className="mcp-preset-button" disabled={disabled} onClick={() => void activatePreset(preset)}><Plus size={15} /><span>{action === `preset:${preset.id}` ? `正在安装并测试 ${preset.name}…` : (preset.id.includes("dsh-free-search") || preset.args?.includes("dsh-free-search-mcp") ? "一键安装并启用 DSH 免费联网搜索（15 项完整工具）" : `使用模板：${preset.name}`)}<small>{preset.description || "使用推荐配置连接此工具"}</small></span></button>)}</div>}
     <div className="mcp-server-list" aria-busy={loading}>{loading ? <p className="mcp-empty" role="status">正在载入 MCP 服务与预设…</p> : servers.length === 0 ? <p className="mcp-empty">尚未添加外部工具。可选择上方预设，或添加自己的 Stdio / HTTP 服务。</p> : servers.map(server => <article className="mcp-server-row" key={server.id}>
       <div className="mcp-server-main"><div className="mcp-server-title"><Server size={14} /><strong>{server.name}</strong><span className="mcp-transport">{server.transport === "stdio" ? "Stdio" : "HTTP"}</span></div>{server.description && <p>{server.description}</p>}<div className="mcp-secret-indicators">{Object.entries(server.env_masked ?? {}).map(([key, masked]) => <span key={`env:${key}`}><KeyRound size={11} />{key} · {masked || "已保存"}</span>)}{Object.entries(server.headers_masked ?? {}).map(([key, masked]) => <span key={`header:${key}`}><KeyRound size={11} />{key} · {masked || "已保存"}</span>)}</div></div>
       <div className="mcp-row-actions"><button type="button" role="switch" aria-checked={server.enabled} aria-label={`${server.enabled ? "停用" : "启用"} ${server.name}`} className={server.enabled ? "mcp-switch enabled" : "mcp-switch"} disabled={disabled} onClick={() => void toggleServer(server)}><i /><span>{server.enabled ? "已启用" : "已停用"}</span></button><button type="button" className="text-button" disabled={disabled} onClick={() => void testDraft(server)}>{action === `test:${server.id}` ? "测试中…" : "测试"}</button><button type="button" className="text-button" disabled={disabled} onClick={() => openDraft(draftFromServer(server))}>编辑</button><button type="button" className="icon-button danger" disabled={disabled} aria-label={`删除 ${server.name}`} onClick={() => setDeleteId(deleteId === server.id ? null : server.id)}><Trash2 size={13} /></button></div>

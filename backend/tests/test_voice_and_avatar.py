@@ -256,3 +256,23 @@ def test_rest_voice_and_avatar_endpoints_and_file_auth(tmp_path: Path) -> None:
     assert client.get(f"{file_url}?token=sec").content == b"glTF1234"
     assert client.delete("/api/v1/avatars/builtin-default-3d", headers=auth).status_code == 400
     assert client.delete(f"/api/v1/avatars/{aid}", headers=auth).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_edge_tts_provider_falls_back_to_backup_voice_on_1006_error() -> None:
+    seen_voices: list[str] = []
+
+    class _FlakyComm:
+        def __init__(self, text: str, voice: str) -> None:
+            self.voice = voice
+            seen_voices.append(voice)
+
+        async def stream(self):
+            if self.voice == "zh-CN-XiaoxiaoNeural":
+                raise RuntimeError("close code 1006, received: turn.start")
+            yield {"type": "audio", "data": b"backup-mp3"}
+
+    provider = EdgeTTSProvider(communicator_factory=_FlakyComm, enable_local_fallback=False)
+    audio, fmt = await provider.synthesize("你好", "zh-CN-XiaoxiaoNeural")
+    assert audio == b"backup-mp3" and fmt == "mp3"
+    assert seen_voices == ["zh-CN-XiaoxiaoNeural", "zh-CN-XiaoyiNeural"]

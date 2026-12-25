@@ -129,9 +129,9 @@ MCP_PRESETS: tuple[dict[str, Any], ...] = (
         "command": "npx",
         "args": ["-y", "-p", "dsh-free-search", "dsh-free-search-mcp"],
         "url": "",
-        "timeout_seconds": 30.0,
-        "allowed_tools": ["web_search", "web_fetch", "video_search"],
-        "description": "免 API Key 多引擎联网搜索（含网页搜索、页面读取与视频检索），需本机已安装 Node.js / npx。",
+        "timeout_seconds": 45.0,
+        "allowed_tools": [],
+        "description": "免 API Key 完整联网工具包（15 项工具：网页/多引擎/视频/天气/学术/页面抓取等），点击即可一键安装启用。",
         "docs_url": "https://github.com/DDDMUC/dsh-free-search",
     },
     {
