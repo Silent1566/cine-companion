@@ -7,6 +7,8 @@ CineCompanion 是面向个人的 AI 影视陪伴应用，将角色聊天、长�
 - **M1 核心底座**：三内置伴侣角色（小影/阿澈/栗子）、文字/语音对话（实时思考动效与安全 Markdown）、四层长期记忆与羁绊成长、TMDB/豆瓣搜索推荐与三方打分、VRM/Live2D 形象导入。
 - **M2 防剧透陪看与实时语音**：内置本地放映室（视频 + SRT/ASS/VTT 字幕解析）、桌面/窗口捕获（`getDisplayMedia` + 8×8 帧差抽帧）、严格服务端时间码防剧透闸门、主动弹幕与档位秒切（`quiet`/`balanced`/`chatty`）、建议暂停/回退提示、完播自动生成可编辑观影手账与羁绊推进、实时 VAD 语音打断。
 - **M3 多角色共看、MCP 工具桥与跨端套件**：多伴侣同房间轮流吐槽且记忆/手账完全隔离（`/ws/v1/watch/room/{id}`）、标准 MCP（`stdio` + `streamable_http`）与一键预设 `dsh-free-search-mcp`、极简嵌入页 `/embed/avatar`、冻结的 `v1` 协议文档与 Flutter/Android 接入示例（见 `docs/integration/`）。
+- **本地分层模型与离线语音中心**：硬件自动探测与性价比推荐，支持 4 档本地小模型（`Qwen3.5-2B` / `4B 默认推荐` / `9B` / `Qwen4-35B-A3B`）一键拉取切换与混合路由，以及纯 CPU 离线中文语音（`Kokoro v1.1` / `MeloTTS` TTS + `SenseVoice Small` STT）。
+- **DSH 风格插件化开放生态**：声明式 `manifest.json` + `plugin.py` 规范（工具、角色包、片源、语音、陪看钩子五大扩展点），支持市场一键安装、本地目录与 `.zip` 上传、配置脱敏、热重载，内置 3 个示范插件与完整 SDK 文档（见 [`docs/plugins/plugin-sdk.md`](docs/plugins/plugin-sdk.md)）。
 
 ## PC 一键启动
 

@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 
@@ -9,9 +10,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import (
     rest_cine,
     rest_config,
+    rest_local_ai,
     rest_mcp,
     rest_memories,
     rest_personas,
+    rest_plugins,
     rest_watch,
     ws_session,
 )
@@ -24,11 +27,13 @@ from app.config import Settings
 from app.db.database import Database
 from app.llm.openai_client import OpenAICompatClient
 from app.llm.router import SLOTS, LLMClient, ModelRouter
+from app.local_ai.manager import LocalModelManager
 from app.mcp.manager import McpToolManager
 from app.mcp.store import McpServerStore
 from app.memory.consolidator import MemoryConsolidator
 from app.memory.growth import BondEngine
 from app.memory.store import MemoryStore
+from app.plugins.manager import PluginManager
 from app.voice.base import STTProvider, TTSProvider
 from app.voice.providers import VoiceService
 from app.watch.session import WatchSessionService
@@ -48,11 +53,23 @@ def create_app(
 
     db = Database(settings.data_dir / "cine.db")
     db.initialize()
-    app = FastAPI(title="CineCompanion", version="0.1.0")
+    model_router = ModelRouter(db, settings)
+    local_ai_manager = LocalModelManager(db, model_router, settings.data_dir)
+    plugin_manager = PluginManager(db, settings.data_dir)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await local_ai_manager.aclose()
+
+    app = FastAPI(title="CineCompanion", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.db = db
-    model_router = ModelRouter(db, settings)
     app.state.model_router = model_router
+    app.state.local_ai_manager = local_ai_manager
+    app.state.plugin_manager = plugin_manager
     voice_service = VoiceService(
         model_router, tts_override=tts_override, stt_override=stt_override,
     )
@@ -63,7 +80,7 @@ def create_app(
     cine_catalog = CineCatalogService(db, TmdbAdapter(model_router), DoubanAdapter(model_router))
     app.state.cine_catalog = cine_catalog
     mcp_store = McpServerStore(db)
-    mcp_manager = McpToolManager(mcp_store, cine_catalog=cine_catalog)
+    mcp_manager = McpToolManager(mcp_store, cine_catalog=cine_catalog, plugin_manager=plugin_manager)
     app.state.mcp_store = mcp_store
     app.state.mcp_manager = mcp_manager
     memory_store = MemoryStore(db)
@@ -85,10 +102,13 @@ def create_app(
         db, memory_store, bond_engine, consolidator, llm_client, voice_service,
         tool_manager=mcp_manager,
         watch_service=watch_service,
+        plugin_manager=plugin_manager,
     )
     app.include_router(rest_config.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_config.files_router)
+    app.include_router(rest_local_ai.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_mcp.router, dependencies=[Depends(require_auth)])
+    app.include_router(rest_plugins.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_cine.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_personas.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_memories.router, dependencies=[Depends(require_auth)])
@@ -112,7 +132,10 @@ def create_app(
                 "tools_ready": True,
                 "watch_ready": True,
                 "multi_persona_watch": True,
+                "local_ai_ready": True,
+                "plugins_ready": True,
                 "mcp_enabled_count": sum(1 for item in mcp_store.list_servers() if item.enabled),
+                "plugins_enabled_count": sum(1 for item in plugin_manager.list_installed() if item.enabled),
                 **{f"{slot}_configured": model_router.is_configured(slot) for slot in SLOTS},
             },
         }

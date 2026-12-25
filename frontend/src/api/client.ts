@@ -1,5 +1,7 @@
 import type { ProactiveMode, WatchSession, WatchSessionCreatePayload, WatchSessionEndPayload, WatchSessionEndResponse, WatchStatus } from "./watchTypes";
 export type * from "./watchTypes";
+import type { InstalledPlugin, LocalAiStatusResponse, LocalInstallJob, PluginCatalogItem } from "./ecosystemTypes";
+export type * from "./ecosystemTypes";
 
 export type AvatarEmotion = "neutral" | "happy" | "amused" | "surprised" | "thinking" | "touched" | "annoyed" | "sleepy";
 
@@ -244,4 +246,36 @@ export const api = {
     request<WatchSession>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}`, { method: "PATCH", body: JSON.stringify(body) }),
   endWatchSession: (watchSessionId: string, body?: WatchSessionEndPayload) =>
     request<WatchSessionEndResponse>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}/end`, { method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
+  getLocalAiStatus: (refresh = false) =>
+    request<LocalAiStatusResponse>(`/api/v1/local-ai/status${refresh ? "?refresh=true" : ""}`),
+  detectLocalAi: () =>
+    request<LocalAiStatusResponse>("/api/v1/local-ai/detect", { method: "POST" }),
+  installLocalModel: (modelId: string) =>
+    request<LocalInstallJob>("/api/v1/local-ai/install", { method: "POST", body: JSON.stringify({ model_id: modelId }) }),
+  getLocalInstallJob: (jobId: string) =>
+    request<LocalInstallJob>(`/api/v1/local-ai/jobs/${encodeURIComponent(jobId)}`),
+  activateLocalModel: (body: { model_id: string; slots?: string[]; voice_id?: string; ollama_base_url?: string }) =>
+    request<{ activated: boolean; slots: string[]; model_id: string }>("/api/v1/local-ai/activate", { method: "POST", body: JSON.stringify(body) }),
+  deleteLocalModel: (modelId: string) =>
+    request<{ deleted: boolean; model_id: string }>(`/api/v1/local-ai/models/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
+  listPlugins: () =>
+    request<{ plugins: InstalledPlugin[]; tool_count: number; hook_count: number }>("/api/v1/plugins"),
+  getPluginCatalog: () =>
+    request<{ catalog: PluginCatalogItem[] }>("/api/v1/plugins/catalog"),
+  installPlugin: (body: { catalog_id?: string; local_dir?: string; enable?: boolean }) =>
+    request<InstalledPlugin>("/api/v1/plugins/install", { method: "POST", body: JSON.stringify(body) }),
+  uploadPluginZip: (file: File) => {
+    const form = new FormData(); form.append("file", file);
+    return request<InstalledPlugin>("/api/v1/plugins/upload", { method: "POST", body: form });
+  },
+  enablePlugin: (pluginId: string) =>
+    request<InstalledPlugin>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/enable`, { method: "POST" }),
+  disablePlugin: (pluginId: string) =>
+    request<InstalledPlugin>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/disable`, { method: "POST" }),
+  updatePluginSettings: (pluginId: string, settings: Record<string, unknown>) =>
+    request<InstalledPlugin>(`/api/v1/plugins/${encodeURIComponent(pluginId)}/settings`, { method: "PUT", body: JSON.stringify({ settings }) }),
+  uninstallPlugin: (pluginId: string) =>
+    request<{ deleted: boolean; id: string }>(`/api/v1/plugins/${encodeURIComponent(pluginId)}`, { method: "DELETE" }),
+  reloadPlugins: () =>
+    request<{ plugins: InstalledPlugin[]; tool_count: number; hook_count: number }>("/api/v1/plugins/reload", { method: "POST" }),
 };

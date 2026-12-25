@@ -1,0 +1,29 @@
+{
+  "id": "bangumi-acg-source",
+  "name": "Bangumi 番剧检索",
+  "version": "1.0.0",
+  "api_version": "1",
+  "author": "CineCompanion",
+  "description": "通过 Bangumi 公开接口查询动画、漫画与游戏，返回标题、日期和条目链接，不包含剧情简介。",
+  "icon": "search",
+  "tags": ["Bangumi", "ACG", "番剧"],
+  "permissions": ["network", "media_search"],
+  "settings_schema": [
+    {"key": "user_agent", "label": "User-Agent", "type": "string", "default": "CineCompanion/1.0 (Bangumi plugin)", "description": "可填写自己的应用名和联系方式，用于向 Bangumi 标识请求。"}
+  ],
+  "contributes": {
+    "media_sources": ["bangumi"],
+    "tools": [
+      {
+        "name": "search_bangumi",
+        "description": "按关键词在 Bangumi 搜索番剧、漫画、游戏等 ACG 条目。",
+        "handler": "search_bangumi",
+        "input_schema": {
+          "type": "object",
+          "properties": {"keyword": {"type": "string", "description": "番剧名或 ACG 作品关键词"}},
+          "required": ["keyword"]
+        }
+      }
+    ]
+  }
+}

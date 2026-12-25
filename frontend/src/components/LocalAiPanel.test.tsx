@@ -1,0 +1,157 @@
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { api, type LocalAiStatusResponse, type LocalInstallJob, type LocalModelItem } from "../api/client";
+import { formatModelSize, getJobForModel, LocalAiCatalog, LocalAiPanel, selectRecommendedModel, watchInstallJobs } from "./LocalAiPanel";
+
+const base: LocalModelItem = {
+  id: "q4", name: "Qwen3.5-4B", kind: "llm", tier: "best_value", tier_label: "高性价比", engine: "ollama",
+  model_tag: "qwen3.5:4b", size_mb: 3072, min_ram_gb: 8, min_vram_gb: 4, recommended_default: true,
+  recommended_for_device: false, capabilities: ["中文对话"], summary: "日常对话", hardware_note: "建议 8 GB 内存",
+  installed: false, active_slots: [], status: "not_installed",
+};
+const light: LocalModelItem = {
+  ...base, id: "q2", name: "Qwen3.5-2B", tier: "ultra_light", tier_label: "轻量", recommended_default: false,
+  recommended_for_device: true, installed: true, status: "installed", active_slots: ["memory"],
+};
+const voice: LocalModelItem = {
+  ...base, id: "kokoro", name: "Kokoro v1.1", kind: "tts", engine: "sherpa_onnx", tier_label: "中文播报",
+  size_mb: 480, installed: true, status: "installed", capabilities: ["多音色"], default_voice: "2",
+  voices: [{ id: "1", label: "女声" }, { id: "2", label: "男声" }],
+};
+const job: LocalInstallJob = {
+  job_id: "j4", model_id: "q4", kind: "llm", status: "queued", progress: 0, message: "等待下载",
+};
+const status: LocalAiStatusResponse = {
+  hardware: {
+    cpu: "Ryzen", ram_gb: 16, gpu_name: "RTX", vram_gb: 6, recommended_llm_id: "q2", ollama_installed: true,
+    ollama_running: true, ollama_base_url: "http://localhost:11434", ollama_models: ["qwen3.5:2b"],
+    lmstudio_running: false, lmstudio_models: [], sherpa_onnx_available: true,
+  },
+  models: [
+    { ...base, id: "q35", name: "Qwen4-35B-A3B", tier: "flagship", recommended_default: false },
+    voice, base, { ...base, id: "q9", name: "Qwen3.5-9B", tier: "balanced", recommended_default: false }, light,
+    { ...voice, id: "melo", name: "MeloTTS", installed: false, status: "not_installed" },
+    { ...voice, id: "sense", name: "SenseVoice", kind: "stt", voices: undefined, default_voice: undefined },
+  ],
+  jobs: [],
+  active_routing: { chat_model: "", chat_provider: "", memory_model: "qwen3.5:2b", tts_provider: "", stt_provider: "" },
+};
+
+function catalog(changes: Partial<LocalAiStatusResponse> = {}) {
+  return renderToStaticMarkup(<LocalAiCatalog status={{ ...status, ...changes }} onAction={() => undefined} />);
+}
+
+describe("local AI catalog", () => {
+  it("formats model sizes without rounding small speech packs down to zero", () => {
+    expect(formatModelSize(2560)).toBe("2.5 GB");
+    expect(formatModelSize(480)).toBe("480 MB");
+    expect(formatModelSize(0)).toBe("—");
+  });
+
+  it("prioritizes the device-specific LLM over the default and ignores voice recommendations", () => {
+    expect(selectRecommendedModel([voice, base, light])?.id).toBe("q2");
+    expect(selectRecommendedModel([voice, base])?.id).toBe("q4");
+    expect(selectRecommendedModel([voice])).toBeUndefined();
+  });
+
+  it("prefers a pending retry to old failures and never mixes models", () => {
+    const failed = { ...job, job_id: "old", status: "failed" as const };
+    expect(getJobForModel([failed, job], "q4")?.job_id).toBe("j4");
+    expect(getJobForModel([failed], "q4")?.status).toBe("failed");
+    expect(getJobForModel([job], "q2")).toBeUndefined();
+  });
+
+  it("renders disconnected settings safely before a service or browser exists", () => {
+    const html = renderToStaticMarkup(<LocalAiPanel serviceConnected={false} />);
+    expect(html).toContain("影伴服务与鉴权");
+    expect(html).toContain("重新检测硬件");
+    expect(html).toContain("disabled");
+    expect(html).not.toContain("一键下载");
+  });
+
+  it("presents hardware and actionable Ollama setup without obscuring offline voice support", () => {
+    const html = catalog({ hardware: { ...status.hardware, ollama_installed: false, ollama_running: false } });
+    for (const label of ["Ryzen", "16 GB", "RTX", "6 GB", "winget install", "ollama.com/download", "LM Studio", "sherpa-onnx"]) {
+      expect(html).toContain(label);
+    }
+    expect(html).toContain("设为本地语音");
+    const stopped = catalog({ hardware: { ...status.hardware, ollama_running: false } });
+    expect(stopped).toContain("启动 Ollama 后重新检测硬件");
+    expect(stopped).toContain("ollama.com/download");
+  });
+
+  it("orders all tiers, distinguishes best value from device fit and exposes both routing actions", () => {
+    const html = catalog();
+    const names = ["Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-9B", "Qwen4-35B-A3B", "Kokoro v1.1"];
+    const offsets = names.map(name => html.indexOf(name));
+    expect(offsets[0]).toBeGreaterThan(-1);
+    expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
+    expect(html.match(/性价比推荐/g)).toHaveLength(1);
+    for (const label of ["本机推荐", "中文对话", "建议 8 GB 内存", "一键下载安装", "设为对话模型", "设为轻任务模型", "删除"]) {
+      expect(html).toContain(label);
+    }
+  });
+
+  it("selects the default voice, offers TTS download and separates dictation", () => {
+    const html = catalog();
+    expect(html).toContain("MeloTTS");
+    expect(html).toContain("SenseVoice");
+    expect(html).toMatch(/selected="">男声/);
+    expect(html).toContain("一键下载<");
+    expect(html).toContain("设为本地语音");
+    expect(html).toContain("设为本地听写");
+  });
+
+  it("shows percent progress instead of a duplicate install and allows retry after failure", () => {
+    const html = catalog({ models: [base], jobs: [{ ...job, status: "downloading", progress: 36 }] });
+    expect(html).toContain("<progress");
+    expect(html).toContain("36%");
+    expect(html).not.toContain("一键下载安装");
+    const failure = catalog({ models: [base], jobs: [{ ...job, status: "failed", error: "磁盘空间不足" }] });
+    expect(failure).toContain("磁盘空间不足");
+    expect(failure).toContain("一键下载安装");
+  });
+});
+
+describe("local installation polling", () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+
+  it("polls pending jobs every 1200 ms, reports progress, and requests a refresh at completion", async () => {
+    vi.useFakeTimers();
+    const check = vi.spyOn(api, "getLocalInstallJob")
+      .mockResolvedValueOnce({ ...job, status: "downloading", progress: 40 })
+      .mockResolvedValueOnce({ ...job, status: "extracting", progress: 95 })
+      .mockResolvedValueOnce({ ...job, status: "ready", progress: 100 });
+    const progress = vi.fn(), refresh = vi.fn();
+    const stop = watchInstallJobs([job, { ...job, job_id: "past", status: "failed" }], progress, refresh, vi.fn());
+    await vi.advanceTimersByTimeAsync(1199);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledWith("j4");
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ progress: 40 }));
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(refresh).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2400);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(check).toHaveBeenCalledTimes(3);
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("ignores in-flight responses after cleanup and does not overlap slow requests", async () => {
+    vi.useFakeTimers();
+    let resolve!: (value: LocalInstallJob) => void;
+    const pending = new Promise<LocalInstallJob>(done => { resolve = done; });
+    const check = vi.spyOn(api, "getLocalInstallJob").mockReturnValue(pending);
+    const progress = vi.fn(), refresh = vi.fn();
+    const stop = watchInstallJobs([{ ...job, status: "extracting" }], progress, refresh, vi.fn());
+    await vi.advanceTimersByTimeAsync(2400);
+    stop();
+    resolve({ ...job, status: "failed" });
+    await vi.advanceTimersByTimeAsync(2400);
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(progress).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

@@ -36,6 +36,7 @@ import {
   type SavedChatConfig,
 } from "../api/configHelpers";
 import { useAppStore } from "../stores/appStore";
+import { LocalAiPanel } from "../components/LocalAiPanel";
 import { McpSettingsPanel } from "../components/McpSettingsPanel";
 import "./SettingsPage.css";
 
@@ -1114,6 +1115,10 @@ export function SettingsPage() {
               </button>
             </div>
           </section>
+          <LocalAiPanel
+            serviceConnected={serviceStatus === "connected" && !serviceBusy}
+            onActivated={() => void loadSettingsData(serviceEpochRef.current, storedBaseUrl)}
+          />
           <McpSettingsPanel serviceConnected={serviceStatus === "connected" && !serviceBusy} />
         </main>
 

@@ -1,0 +1,101 @@
+.plugin-hub { overflow-wrap: anywhere; }
+.plugin-hub .page-heading { align-items: center; flex-wrap: wrap; }
+.plugin-hub .page-heading code, .plugin-example code { color: var(--amber-bright); }
+.plugin-hub .page-empty .button { margin-top: 16px; }
+.plugin-pending { margin: 0 0 12px; color: var(--amber-bright); font-size: 13px; }
+.plugin-hub :is(summary, input):focus-visible { outline: 2px solid var(--amber-bright); outline-offset: 2px; }
+
+.plugin-summary {
+  display: flex; gap: 24px; margin: 0 0 14px; padding: 15px 19px;
+  border: 1px solid #4c4334; border-radius: var(--radius); background: #24221e;
+}
+.plugin-summary div { display: flex; align-items: center; gap: 12px; }
+.plugin-summary div + div { padding-left: 24px; border-left: 1px solid #494237; }
+.plugin-summary dt { color: #d7cdbb; font-size: 13px; }
+.plugin-summary dd { margin: 0; font-size: 21px; font-weight: 600; line-height: 1.2; color: var(--amber-bright); }
+
+.plugin-tabs { display: flex; gap: 25px; margin-bottom: 18px; border-bottom: 1px solid var(--line); }
+.plugin-tabs button {
+  padding: 11px 1px; border-bottom: 2px solid transparent; color: var(--muted);
+  font-size: 13px; font-weight: 600; cursor: pointer; transition: color .16s, border-color .16s;
+}
+.plugin-tabs button:hover { color: var(--ink); }
+.plugin-tabs [aria-selected="true"] { color: var(--amber-bright); border-color: var(--amber); }
+.plugin-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  align-items: start; gap: 16px;
+}
+
+.plugin-card, .plugin-import form { min-width: 0; display: grid; gap: 13px; padding: 19px; }
+.plugin-card header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.plugin-hub h2 { margin: 0; font-size: 16px; font-weight: 640; }
+.plugin-byline, .plugin-community, .plugin-permissions, .plugin-settings small { color: var(--muted); font-size: 12px; }
+.plugin-byline { margin: 4px 0 0; }
+.plugin-description { margin: 0; color: #d4cec5; font-size: 13px; }
+.plugin-official, .plugin-installed, .plugin-switch, .plugin-settings summary, .plugin-hub label > span {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 13px;
+}
+.plugin-official, .plugin-community, .plugin-switch { flex-shrink: 0; }
+.plugin-official, .plugin-import label svg { color: var(--amber-bright); }
+.plugin-installed { min-height: 36px; color: var(--green); }
+.plugin-switch { min-height: 32px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.plugin-switch span { width: 32px; border-radius: 12px; padding: 3px; background: #726e68; transition: background .16s; }
+.plugin-switch span::before {
+  content: ""; display: block; width: 13px; height: 13px; border-radius: 50%; background: var(--ink);
+  transition: transform .16s ease;
+}
+.plugin-switch[aria-checked="true"] { color: var(--amber-bright); }
+.plugin-switch[aria-checked="true"] span { background: var(--amber); }
+.plugin-switch[aria-checked="true"] span::before { background: #211a12; transform: translateX(13px); }
+.plugin-switch:hover:not(:disabled) span { outline: 1px solid var(--amber-bright); outline-offset: 2px; }
+
+.plugin-badges, .plugin-permissions, .plugin-confirm, .plugin-card footer {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+}
+.plugin-badges span { padding: 2px 8px; color: #e7c995; background: #342c20; border-radius: 5px; font-size: 12px; }
+.plugin-permissions code { padding: 1px 8px; border: 1px solid #484842; border-radius: 99px; color: #c6bfb7; }
+.plugin-warning {
+  display: flex; align-items: flex-start; gap: 7px; padding: 9px 12px; margin: 0;
+  color: var(--red); background: #312320; border-radius: 8px; font-size: 13px;
+}
+.plugin-warning svg { flex-shrink: 0; margin-top: 2px; }
+.plugin-card footer { justify-content: space-between; border-top: 1px solid var(--line); padding-top: 11px; }
+.plugin-remove { margin-left: auto; color: var(--muted); }
+.plugin-remove:hover:not(:disabled), .plugin-danger { color: var(--red); background: #372521; }
+.plugin-danger:hover:not(:disabled) { border-color: var(--red); }
+.plugin-confirm { width: 100%; color: var(--red); font-size: 13px; }
+.plugin-confirm span { margin-right: auto; }
+
+.plugin-settings { min-width: 0; }
+.plugin-settings[open] { flex-basis: 100%; }
+.plugin-settings summary { min-height: 36px; list-style: none; color: #d9d3c8; cursor: pointer; }
+.plugin-settings summary::-webkit-details-marker { display: none; }
+.plugin-settings summary:hover, .plugin-settings[open] summary { color: var(--amber-bright); }
+.plugin-settings[open] summary svg:last-child { transform: rotate(180deg); }
+.plugin-settings form { display: grid; gap: 13px; padding: 10px 0; }
+.plugin-settings label { min-width: 0; }
+.plugin-settings input[type="checkbox"] { width: 16px; height: 16px; padding: 0; accent-color: var(--amber); cursor: pointer; }
+.plugin-settings .button, .plugin-import .button { justify-self: start; }
+
+.plugin-import .plugin-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.plugin-import p:not(.plugin-warning) { margin: 8px 0 16px; color: var(--muted); font-size: 13px; }
+.plugin-import label { min-width: 0; gap: 10px; }
+.plugin-import label span { color: var(--ink); font-size: 15px; font-weight: 620; }
+.plugin-import input::file-selector-button { margin-right: 10px; color: var(--amber-bright); cursor: pointer; }
+.plugin-example { margin-top: 25px; }
+.plugin-example pre { padding: 16px; background: var(--sidebar); border-radius: 10px; font-size: 13px; white-space: pre-wrap; }
+
+@media (max-width: 720px) {
+  .plugin-summary { padding: 12px 0; gap: 0; }
+  .plugin-summary div { flex: 1; flex-direction: column-reverse; gap: 4px; }
+  .plugin-summary div + div { padding-left: 0; }
+  .plugin-summary dt, .plugin-tabs button { font-size: 12px; }
+  .plugin-tabs { gap: 8px; justify-content: space-between; }
+  .plugin-hub :is(.button, .plugin-switch, summary, input:not([type="checkbox"])) { min-height: 44px; }
+  .plugin-import .plugin-grid { grid-template-columns: minmax(0, 1fr); }
+  .plugin-card, .plugin-import form { padding: 15px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plugin-switch span, .plugin-switch span::before, .plugin-tabs button { transition: none; }
+}

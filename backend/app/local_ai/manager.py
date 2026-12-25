@@ -1,0 +1,343 @@
+"""Local catalog state, background installs, and explicit provider-slot bindings."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import tarfile
+import tempfile
+from contextlib import closing, nullcontext
+from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+
+from app.db.database import Database
+from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
+
+from .catalog import CATALOG_BY_ID, LOCAL_MODEL_CATALOG, LocalModelSpec
+from .hardware import OLLAMA_BASE_URL, HardwareDetector
+
+_LLM_SLOTS = ("chat", "memory", "vision")
+_OLLAMA_HELP = (
+    "无法连接 Ollama。请先安装并启动 Ollama（https://ollama.com/download），"
+    "或在 Windows 终端运行 winget install Ollama.Ollama，然后重新检测。"
+)
+_MAX_VOICE_BYTES = 2 * 1024**3
+
+
+def _spec(model_id: str) -> LocalModelSpec:
+    if model_id not in CATALOG_BY_ID:
+        raise ValueError("未知的本地模型。")
+    return CATALOG_BY_ID[model_id]
+
+
+def _extract(archive: Path, destination: Path, archive_root: str) -> int:
+    """Copy only plain files into a fresh staging tree, never apply archive metadata."""
+    size = 0
+    with tarfile.open(archive, "r|bz2") as tar:
+        for index, member in enumerate(tar):
+            path = PurePosixPath(member.name)
+            if (path.is_absolute() or ".." in path.parts or "\\" in member.name or ":" in member.name
+                    or any(p.endswith((".", " ")) for p in path.parts)
+                    or not (member.isdir() or member.isfile())):
+                raise ValueError("模型压缩包包含不安全的路径或链接。")
+            if path.parts and path.parts[0] == archive_root:
+                path = path.relative_to(archive_root)
+            target = destination / path
+            size += member.size
+            if index >= 50000 or member.size < 0 or size > _MAX_VOICE_BYTES:
+                raise ValueError("模型压缩包超出安全大小限制。")
+            if member.isdir():
+                target.mkdir(exist_ok=True, parents=True)
+                continue
+            target.parent.mkdir(exist_ok=True, parents=True)
+            with tar.extractfile(member) as source, target.open("xb") as out:
+                shutil.copyfileobj(source, out)
+    if not size:
+        raise ValueError("模型压缩包为空。")
+    return size
+
+
+class LocalModelManager:
+    def __init__(self, db: Database, router: ModelRouter, data_dir: Path,
+                 http_client: httpx.AsyncClient | None = None, detector: HardwareDetector | None = None):
+        self.db = db
+        self.router = router
+        self.root = Path(data_dir).resolve() / "local-models"
+        self.http_client = http_client
+        self.detector = detector or HardwareDetector(http_client)
+        self._hardware: dict | None = None
+        self._probe_lock = asyncio.Lock()
+        # Only the latest job for each catalog entry is retained.
+        self._jobs: dict[str, dict] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._deleting: set[str] = set()
+
+    async def aclose(self) -> None:
+        tasks = list(self._tasks.items())
+        for model_id, task in tasks:
+            # A worker thread extracting files must finish before staging cleanup.
+            if self._jobs[model_id]["status"] != "extracting":
+                task.cancel()
+        await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+
+    async def _profile(self, refresh: bool = False) -> dict:
+        async with self._probe_lock:
+            if refresh or self._hardware is None:
+                self._hardware = await self.detector.detect()
+            return self._hardware
+
+    def _records(self) -> dict[str, dict]:
+        with closing(self.db.connect()) as conn:
+            rows = conn.execute("SELECT * FROM local_model_installs")
+            return {row["model_id"]: dict(row) for row in rows}
+
+    def _routing(self) -> tuple[dict, dict[str, list[str]]]:
+        active = {spec.id: [] for spec in LOCAL_MODEL_CATALOG}
+        routes = {"chat_model": "", "chat_provider": "", "memory_model": "",
+                  "tts_provider": "edge_tts", "stt_provider": ""}
+        for slot in (*_LLM_SLOTS, "tts", "stt"):
+            try:
+                cfg = self.router.get_slot(slot)
+            except SlotNotConfigured:
+                continue
+            if slot in ("chat", "memory"):
+                routes[f"{slot}_model"] = cfg.model
+            if slot in ("chat", "tts", "stt"):
+                routes[f"{slot}_provider"] = cfg.provider
+            if cfg.slot != slot:  # inherited chat is not an explicit slot assignment
+                continue
+            for spec in LOCAL_MODEL_CATALOG:
+                if ((cfg.provider == "ollama" and cfg.model == spec.model_tag)
+                        or (cfg.provider == "local_sherpa" and cfg.model == spec.id)):
+                    active[spec.id].append(slot)
+        return routes, active
+
+    async def get_status(self, refresh: bool = False) -> dict:
+        hardware = await self._profile(refresh)
+        records, (routes, active) = await asyncio.gather(
+            asyncio.to_thread(self._records), asyncio.to_thread(self._routing),
+        )
+        models = []
+        for spec in LOCAL_MODEL_CATALOG:
+            record = records.get(spec.id, {})
+            job = self._jobs.get(spec.id, {})
+            path = record.get("local_path", "")
+            installed = record.get("status") == "installed"
+            if spec.kind == "llm":
+                recommended = spec.id == hardware["recommended_llm_id"]
+                if hardware["ollama_running"]:
+                    installed = spec.model_tag in hardware["ollama_models"]
+            else:
+                recommended = spec.recommended_default
+                installed = installed and bool(path) and Path(path).is_dir()
+            error = job.get("error", record.get("error", ""))
+            status = "installed" if installed else "not_installed"
+            if job.get("status") in {"queued", "downloading", "extracting"}:
+                status = "downloading"
+            elif error:
+                status = "error"
+            models.append({
+                **spec.to_dict(), "recommended_for_device": recommended, "installed": installed,
+                "status": status, "active_slots": active[spec.id], "local_path": path, "error": error,
+            })
+        return {"hardware": hardware, "models": models, "active_routing": routes,
+                "jobs": [job.copy() for job in reversed(self._jobs.values())]}
+
+    def _record(self, spec: LocalModelSpec, path: str, size: int) -> None:
+        with closing(self.db.connect()) as conn, conn:
+            conn.execute(
+                """INSERT INTO local_model_installs(model_id, kind, engine, status, local_path, size_bytes)
+                   VALUES (?, ?, ?, 'installed', ?, ?)
+                   ON CONFLICT(model_id) DO UPDATE SET status = 'installed', local_path = excluded.local_path,
+                       size_bytes = excluded.size_bytes, error = '', updated_at = CURRENT_TIMESTAMP""",
+                (spec.id, spec.kind, spec.engine, path, size),
+            )
+
+    def get_job(self, job_id: str) -> dict | None:
+        return next((j.copy() for j in self._jobs.values() if j["job_id"] == job_id), None)
+
+    async def start_install(self, model_id: str) -> dict:
+        spec = _spec(model_id)
+        if model_id in self._deleting:
+            raise ValueError("正在删除该模型。")
+        if model_id in self._tasks:
+            return self._jobs[model_id].copy()
+        job = {"job_id": uuid4().hex, "model_id": model_id, "kind": spec.kind, "status": "queued",
+               "progress": 0, "message": "等待下载", "error": ""}
+        self._jobs.pop(model_id, None)
+        self._jobs[model_id] = job
+        self._tasks[model_id] = asyncio.create_task(self._install(spec, job))
+        return job.copy()
+
+    def _http(self, spec: LocalModelSpec):
+        if self.http_client is not None:
+            return nullcontext(self.http_client)
+        return httpx.AsyncClient(trust_env=spec.engine != "ollama", timeout=httpx.Timeout(120, connect=5))
+
+    async def _install(self, spec: LocalModelSpec, job: dict) -> None:
+        job.update(status="downloading", message="正在下载")
+        try:
+            async with self._http(spec) as client:
+                if spec.engine == "ollama":
+                    await self._pull(client, spec, job)
+                else:
+                    await self._download_voice(client, spec, job)
+            job.update(status="ready", progress=100, message="安装完成")
+        except asyncio.CancelledError:
+            job.update(status="failed", message="安装取消", error="安装已取消。")
+            raise
+        except Exception as exc:
+            job.update(status="failed", message="安装失败", error=str(exc) or type(exc).__name__)
+        finally:
+            self._tasks.pop(spec.id, None)
+
+    async def _pull(self, client: httpx.AsyncClient, spec: LocalModelSpec, job: dict) -> None:
+        profile = await self._profile()
+        if not profile["ollama_running"]:
+            raise RuntimeError(_OLLAMA_HELP)
+        base = profile["ollama_base_url"].rstrip("/")
+        payload = {"name": spec.model_tag, "stream": True}
+        total = 0
+        try:
+            async with client.stream("POST", f"{base}/api/pull", json=payload) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if event.get("error"):
+                        raise RuntimeError(event["error"])
+                    if event.get("status") == "success":
+                        break
+                    job["message"] = event.get("status") or "正在下载"
+                    if event.get("total") and "completed" in event:
+                        total = max(total, event["total"])
+                        percent = 100 * event["completed"] // event["total"]
+                        job["progress"] = max(job["progress"], min(99, percent))
+                else:
+                    raise RuntimeError("Ollama 下载中断，请重试。")
+        except httpx.RequestError as exc:
+            raise RuntimeError(_OLLAMA_HELP) from exc
+        self._record(spec, "", total)
+        tags = self._hardware["ollama_models"]
+        if spec.model_tag not in tags:
+            tags.append(spec.model_tag)
+
+    def _voice_path(self, spec: LocalModelSpec, stored: str | None = None) -> Path:
+        target = self.root / spec.id
+        if (target.resolve() != target or self.root.resolve() != self.root
+                or (stored is not None and Path(stored) != target)):
+            raise ValueError("拒绝访问不安全的模型目录。")
+        return target
+
+    async def _download_voice(self, client: httpx.AsyncClient, spec: LocalModelSpec, job: dict) -> None:
+        target = self._voice_path(spec)
+        self.root.mkdir(exist_ok=True, parents=True)
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            archive, staged = Path(temp) / "download.tar.bz2", Path(temp) / "model"
+            async with client.stream("GET", spec.download_url, follow_redirects=True) as response:
+                response.raise_for_status()
+                total = int(response.headers.get("content-length", 0))
+                with archive.open("wb") as out:
+                    async for chunk in response.aiter_bytes(256 * 1024):
+                        out.write(chunk)
+                        if out.tell() > _MAX_VOICE_BYTES:
+                            raise ValueError("下载文件超过安全大小限制。")
+                        if total:
+                            job["progress"] = min(95, 95 * out.tell() // total)
+            job.update(status="extracting", message="正在解压", progress=96)
+            staged.mkdir()
+            size = await asyncio.to_thread(_extract, archive, staged, spec.archive_root)
+            # Keep the previous install usable until the entire archive has been verified.
+            previous = Path(temp) / "previous"
+            if target.exists():
+                self._voice_path(spec).rename(previous)
+            try:
+                staged.rename(target)
+                self._record(spec, str(target), size)
+            except Exception:
+                if not staged.exists():
+                    target.rename(staged)
+                if previous.exists():
+                    previous.rename(target)
+                raise
+
+    async def activate(self, model_id: str, slots: list[str] | None = None, voice_id: str | None = None,
+                       ollama_base_url: str | None = None) -> dict:
+        spec = _spec(model_id)
+        if model_id in self._deleting:
+            raise ValueError("正在删除该模型。")
+        if spec.kind == "llm":
+            slots = list(dict.fromkeys(slots or ["chat"]))
+            if any(slot not in _LLM_SLOTS for slot in slots):
+                raise ValueError("语言模型只能分配给 chat、memory 或 vision。")
+            base = (ollama_base_url or (self._hardware or {}).get("ollama_base_url") or OLLAMA_BASE_URL)
+            base = base.rstrip("/").removesuffix("/v1")
+            url = urlsplit(base)
+            if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.query or url.fragment:
+                raise ValueError("Ollama 服务地址无效。")
+            for slot in slots:
+                self.router.upsert_slot(SlotConfig(
+                    slot, "ollama", f"{base}/v1", spec.model_tag, api_key="", options={"local_model_id": spec.id},
+                ))
+        else:
+            slots = [spec.kind]
+            record = self._records().get(spec.id)
+            if not record or record["status"] != "installed":
+                raise ValueError("请先安装离线语音模型。")
+            path = self._voice_path(spec, record["local_path"])
+            if not path.is_dir():
+                raise ValueError("离线语音模型目录不存在，请重新安装。")
+            options = {"model_dir": str(path), "model_tag": spec.model_tag}
+            if spec.kind == "tts":
+                options["voice_id"] = voice_id or spec.default_voice
+            self.router.upsert_slot(SlotConfig(spec.kind, "local_sherpa", model=spec.id, options=options))
+        return {"activated": True, "model_id": spec.id, "slots": slots}
+
+    async def delete_model(self, model_id: str) -> dict:
+        spec = _spec(model_id)
+        if model_id in self._tasks or model_id in self._deleting:
+            raise ValueError("模型正在安装或删除中。")
+        self._deleting.add(model_id)
+        try:
+            if spec.engine == "ollama":
+                profile = await self._profile()
+                base = profile["ollama_base_url"].rstrip("/")
+                async with self._http(spec) as client:
+                    try:
+                        response = await client.request("DELETE", f"{base}/api/delete", json={"name": spec.model_tag})
+                        response.raise_for_status()
+                    except httpx.HTTPError as exc:
+                        raise RuntimeError(_OLLAMA_HELP) from exc
+                tags = self._hardware["ollama_models"]
+                if spec.model_tag in tags:
+                    tags.remove(spec.model_tag)
+            else:
+                record = self._records().get(model_id)
+                if record and record["local_path"]:
+                    path = self._voice_path(spec, record["local_path"])
+                    if path.is_dir():
+                        await asyncio.to_thread(shutil.rmtree, path)
+            with closing(self.db.connect()) as conn, conn:
+                conn.execute("DELETE FROM local_model_installs WHERE model_id = ?", (model_id,))
+            # Release only bindings made by this hub, never a cloud or fallback slot.
+            for slot in _LLM_SLOTS if spec.kind == "llm" else (spec.kind,):
+                cfg = self.router.get_configured_slot(slot)
+                if not cfg:
+                    continue
+                if spec.engine == "ollama":
+                    owned = (cfg.provider == "ollama" and cfg.options.get("local_model_id") == model_id
+                             and cfg.model == spec.model_tag and cfg.base_url == f"{base}/v1")
+                else:
+                    owned = (cfg.provider == "local_sherpa" and cfg.model == model_id
+                             and cfg.options.get("model_dir") == str(self.root / spec.id))
+                if owned:
+                    self.router.delete_slot(slot)
+            self._jobs.pop(model_id, None)
+            return {"deleted": True, "model_id": model_id}
+        finally:
+            self._deleting.discard(model_id)

@@ -55,12 +55,13 @@ def _tool_specs(cfg: McpServerConfig, raw_tools: list[dict]) -> list[McpToolSpec
 class McpToolManager:
     def __init__(
         self, store: McpServerStore, cine_catalog=None, client_factory: Callable | None = None,
-        cache_ttl_seconds: float = 60.0,
+        cache_ttl_seconds: float = 60.0, plugin_manager=None,
     ) -> None:
         self.store = store
         self.cine_catalog = cine_catalog
         self.client_factory = client_factory or _client
         self.cache_ttl_seconds = cache_ttl_seconds
+        self.plugin_manager = plugin_manager
         self._cached_at: float | None = None
         self._cached_tools: list[McpToolSpec] = []
         self._cached_errors: list[dict[str, str]] = []
@@ -121,7 +122,8 @@ class McpToolManager:
                     self._cached_tools, self._cached_errors, self._routes = tools, errors, routes
                     # An invalidation during discovery must not leave a fresh-looking stale cache.
                     self._cached_at = time.monotonic() if generation == self._generation else None
-        return self.list_builtin_tools() + list(self._cached_tools), [dict(error) for error in self._cached_errors]
+        plugin_tools = self.plugin_manager.list_tool_specs() if self.plugin_manager is not None else []
+        return self.list_builtin_tools() + plugin_tools + list(self._cached_tools), [dict(error) for error in self._cached_errors]
 
     async def test_server(self, cfg: McpServerConfig) -> dict[str, Any]:
         started = time.perf_counter()
@@ -167,6 +169,8 @@ class McpToolManager:
                 return McpToolResult(True, text[:12000], truncated=len(text) > 12000,
                                      duration_ms=int((time.perf_counter() - started) * 1000),
                                      server_name=server_name, tool_name=tool_name)
+            if qualified_name.startswith("plugin__") and self.plugin_manager is not None:
+                return await self.plugin_manager.execute_tool(qualified_name, arguments)
             await self.list_available_tools()
             route = self._routes.get(qualified_name)
             if route is None:

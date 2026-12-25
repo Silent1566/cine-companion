@@ -213,6 +213,12 @@ class VoiceService:
         config = self._config("tts")
         if config is None or config.provider == "edge_tts":
             return EdgeTTSProvider()
+        if config.provider == "local_sherpa":
+            from app.local_ai.voice_runtime import LocalSherpaTTSProvider
+            model_dir = str(config.options.get("model_dir", "")).strip()
+            model_tag = str(config.options.get("model_tag", "")).strip()
+            default_voice = str(config.options.get("voice_id", "0")).strip() or "0"
+            return LocalSherpaTTSProvider(model_dir=model_dir, model_tag=model_tag, default_voice=default_voice)
         if config.provider in {"openai", "openai_tts", "openai_whisper"}:
             if not config.base_url:
                 raise RuntimeError("TTS provider base_url is not configured")
@@ -230,6 +236,11 @@ class VoiceService:
         config = self._config("stt")
         if config is None:
             raise RuntimeError("STT provider not configured")
+        if config.provider == "local_sherpa":
+            from app.local_ai.voice_runtime import LocalSherpaSTTProvider
+            model_dir = str(config.options.get("model_dir", "")).strip()
+            model_tag = str(config.options.get("model_tag", "")).strip()
+            return LocalSherpaSTTProvider(model_dir=model_dir, model_tag=model_tag)
         if config.provider in {"openai", "openai_tts", "openai_whisper"}:
             if not config.base_url:
                 raise RuntimeError("STT provider base_url is not configured")

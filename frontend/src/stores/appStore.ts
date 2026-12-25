@@ -5,7 +5,7 @@ import type { ChatStatusEvent, ChatTurnStage } from "../api/watchTypes";
 export type ChatRole = "user" | "assistant" | "system" | "danmaku";
 export interface ChatMessage { id: string; role: ChatRole; content: string; emotion?: string; createdAt?: number }
 export interface PendingTurn { turnId: string; stage: ChatTurnStage; message: string; startedAt: number }
-export type PageId = "companion" | "watch" | "cine" | "memories" | "settings";
+export type PageId = "companion" | "watch" | "cine" | "memories" | "plugins" | "settings";
 export interface ServiceInfo { version: string; authRequired: boolean; chatConfigured: boolean }
 export interface VerifiedChatModel {
   serviceBaseUrl: string;

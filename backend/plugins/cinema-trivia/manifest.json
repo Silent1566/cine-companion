@@ -1,0 +1,31 @@
+{
+  "id": "cinema-trivia",
+  "name": "银幕冷知识",
+  "version": "1.0.0",
+  "api_version": "1",
+  "author": "CineCompanion",
+  "description": "离线查找无剧透的电影拍摄趣闻，陪看时轻轻提醒影伴留意幕后工艺。",
+  "icon": "clapperboard",
+  "tags": ["电影", "幕后", "离线"],
+  "permissions": ["watch_context"],
+  "settings_schema": [
+    {"key": "tone", "label": "讲述语气", "type": "string", "default": "轻松", "description": "例如轻松、专业或俏皮。"}
+  ],
+  "contributes": {
+    "tools": [
+      {
+        "name": "get_cinema_trivia",
+        "description": "按中英文片名查找无剧透的拍摄花絮和电影制作冷知识。",
+        "handler": "get_cinema_trivia",
+        "input_schema": {
+          "type": "object",
+          "properties": {"title": {"type": "string", "description": "电影片名，如盗梦空间"}},
+          "required": ["title"]
+        }
+      }
+    ],
+    "watch_hooks": [
+      {"event": "before_chat_prompt", "handler": "before_chat_prompt", "description": "仅在话题适合时分享幕后小知识。"}
+    ]
+  }
+}
