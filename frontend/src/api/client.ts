@@ -1,6 +1,6 @@
 import type { ProactiveMode, WatchSession, WatchSessionCreatePayload, WatchSessionEndPayload, WatchSessionEndResponse, WatchStatus } from "./watchTypes";
 export type * from "./watchTypes";
-import type { InstalledPlugin, LocalAiStatusResponse, LocalInstallJob, PluginCatalogItem } from "./ecosystemTypes";
+import type { InstalledPlugin, LocalAiDiagnostics, LocalAiStatusResponse, LocalInstallJob, PluginCatalogItem } from "./ecosystemTypes";
 export type * from "./ecosystemTypes";
 
 export type AvatarEmotion = "neutral" | "happy" | "amused" | "surprised" | "thinking" | "touched" | "annoyed" | "sleepy";
@@ -250,6 +250,8 @@ export const api = {
     request<LocalAiStatusResponse>(`/api/v1/local-ai/status${refresh ? "?refresh=true" : ""}`),
   detectLocalAi: () =>
     request<LocalAiStatusResponse>("/api/v1/local-ai/detect", { method: "POST" }),
+  getLocalAiDiagnostics: () =>
+    request<LocalAiDiagnostics>("/api/v1/local-ai/diagnostics"),
   installLocalModel: (modelId: string) =>
     request<LocalInstallJob>("/api/v1/local-ai/install", { method: "POST", body: JSON.stringify({ model_id: modelId }) }),
   getLocalInstallJob: (jobId: string) =>

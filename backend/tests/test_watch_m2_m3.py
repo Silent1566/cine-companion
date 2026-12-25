@@ -227,9 +227,13 @@ async def test_keyframes_use_explicit_vision_slot_dedupe_and_filter_future_notes
     service = make_service(db, llm_client=llm)
     sid = make_session(service, persona_ids=["persona-b"])["id"]
     frame = WatchKeyframeUpdate(watch_session_id=sid, position_ms=600_000, image_base64="aW1hZ2U=", frame_hash="hash-a", diff_score=0.8)
-    await service.ingest_keyframe(frame)
-    await service.ingest_keyframe(frame)
+    result = await service.ingest_keyframe(frame)
+    duplicate = await service.ingest_keyframe(frame)
+    assert result["vision_status"] == "ready" and result["status"] == "active"
+    assert duplicate["vision_status"] == "duplicate" and duplicate["duplicate"]
     assert len(llm.calls) == 1 and llm.calls[0][0] == "vision"
+    instruction = llm.calls[0][1][0]["content"]
+    assert "硬字幕" in instruction and "逐字" in instruction and "不猜" in instruction
     image_parts = llm.calls[0][1][-1]["content"]
     assert any(item["type"] == "image_url" and item["image_url"]["url"].startswith("data:image/") for item in image_parts)
     await service.ingest_keyframe(frame.model_copy(update={"reason": "user_ask"}))
@@ -242,17 +246,26 @@ async def test_keyframes_use_explicit_vision_slot_dedupe_and_filter_future_notes
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("configured,fail", [(False, False), (True, True)])
-async def test_keyframe_markers_work_when_vision_is_unconfigured_or_offline(db: Database, configured: bool, fail: bool) -> None:
+@pytest.mark.parametrize("status,reason", [
+    ("unavailable", "未配置"), ("failed", "失败"), ("timeout", "超时"), ("empty", "空"),
+])
+async def test_keyframe_markers_explain_missing_vision_without_private_data(db: Database, status: str, reason: str) -> None:
+    from unittest.mock import AsyncMock
+
     from app.watch.models import WatchKeyframeUpdate
 
-    llm = RecordingLLM(vision=configured, fail=fail)
+    configured = status != "unavailable"
+    llm = RecordingLLM(vision=configured)
+    error = {"failed": RuntimeError("private detail"), "timeout": TimeoutError("private detail")}.get(status)
+    llm.complete = AsyncMock(return_value="  ", side_effect=error)
     service = make_service(db, llm_client=llm)
     sid = make_session(service)["id"]
-    await service.ingest_keyframe(WatchKeyframeUpdate(watch_session_id=sid, position_ms=1000, image_base64="aW1hZ2U=", frame_hash="same"))
+    result = await service.ingest_keyframe(WatchKeyframeUpdate(watch_session_id=sid, position_ms=1000, image_base64="aW1hZ2U=", frame_hash="private hash"))
+    assert result["vision_status"] == status and not result["duplicate"]
     context = service.build_watch_context(sid, position_ms=1000)
-    assert context.recent_visual_notes and "画面" in context.recent_visual_notes[-1]
-    assert len(llm.calls) == (1 if configured else 0)
+    note = context.recent_visual_notes[-1]
+    assert "画面" in note and reason in note and "private" not in note and "aW1hZ2U=" not in note
+    assert llm.complete.await_count == (1 if configured else 0)
 
 
 @pytest.mark.asyncio
@@ -473,4 +486,3 @@ def test_watch_rest_patch_and_end_validation_preserve_existing_session(db: Datab
         assert client.get("/api/v1/watch/sessions", params={"status": "invalid"}).status_code == 422
         assert client.get("/api/v1/watch/sessions", params={"persona_id": "missing"}).status_code == 404
         assert service.get_session(sid)["status"] == "active"
-

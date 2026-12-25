@@ -8,13 +8,16 @@ import shutil
 import tarfile
 import tempfile
 from contextlib import closing, nullcontext
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
 
 from app.db.database import Database
+from app.diagnostics import DiagnosticLog
 from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
 
 from .catalog import CATALOG_BY_ID, LOCAL_MODEL_CATALOG, LocalModelSpec
@@ -26,6 +29,10 @@ _OLLAMA_HELP = (
     "或在 Windows 终端运行 winget install Ollama.Ollama，然后重新检测。"
 )
 _MAX_VOICE_BYTES = 2 * 1024**3
+_PHASES = {"queued": "排队中", "downloading": "正在下载", "extracting": "正在解压",
+           "ready": "安装完成", "failed": "安装失败"}
+_INSTALL_ERRORS = {"RuntimeError", "ValueError", "OSError", "PermissionError", "ReadError",
+                   "ConnectError", "ConnectTimeout", "ReadTimeout", "HTTPStatusError", "CancelledError"}
 
 
 def _spec(model_id: str) -> LocalModelSpec:
@@ -75,6 +82,7 @@ class LocalModelManager:
         self._jobs: dict[str, dict] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._deleting: set[str] = set()
+        self.event_log = DiagnosticLog()
 
     async def aclose(self) -> None:
         tasks = list(self._tasks.items())
@@ -88,6 +96,8 @@ class LocalModelManager:
         async with self._probe_lock:
             if refresh or self._hardware is None:
                 self._hardware = await self.detector.detect()
+                runtime = "offline" if self._hardware["ollama_installed"] else "not_detected"
+                self.event_log.record("ollama.detect", "online" if self._hardware["ollama_running"] else runtime)
             return self._hardware
 
     def _records(self) -> dict[str, dict]:
@@ -160,6 +170,43 @@ class LocalModelManager:
     def get_job(self, job_id: str) -> dict | None:
         return next((j.copy() for j in self._jobs.values() if j["job_id"] == job_id), None)
 
+    async def diagnostics(self) -> dict:
+        """Build a shareable report from an explicit, non-sensitive allowlist."""
+        status = await self.get_status()
+        hardware = status["hardware"]
+        return {
+            "schema_version": 1,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "hardware": {
+                key: hardware[key]
+                for key in (
+                    "cpu", "ram_gb", "gpu_name", "vram_gb",
+                    "recommended_llm_id", "ollama_installed", "ollama_running",
+                    "lmstudio_running", "sherpa_onnx_available",
+                )
+            },
+            "models": [
+                {
+                    "id": model["id"], "kind": model["kind"],
+                    "status": model["status"], "installed": model["installed"],
+                    "active_slots": model["active_slots"],
+                }
+                for model in status["models"]
+            ],
+            "jobs": [
+                {
+                    "model_id": job["model_id"], "kind": job["kind"],
+                    "status": job["status"], "progress": job["progress"],
+                    "phase": _PHASES.get(job["status"], "未知状态"),
+                    "error_type": (job["error_type"] if job.get("error_type") in _INSTALL_ERRORS else "Other")
+                    if job["status"] == "failed" else "",
+                }
+                for job in status["jobs"]
+            ],
+            "recent_events": self.event_log.snapshot(),
+            "privacy": "仅含硬件和运行状态，不含聊天正文、画面、字幕、密钥、服务地址、原始错误或本机路径。",
+        }
+
     async def start_install(self, model_id: str) -> dict:
         spec = _spec(model_id)
         if model_id in self._deleting:
@@ -179,6 +226,8 @@ class LocalModelManager:
         return httpx.AsyncClient(trust_env=spec.engine != "ollama", timeout=httpx.Timeout(120, connect=5))
 
     async def _install(self, spec: LocalModelSpec, job: dict) -> None:
+        started = monotonic()
+        self.event_log.record("model.install", "downloading", kind=spec.kind)
         job.update(status="downloading", message="正在下载")
         try:
             async with self._http(spec) as client:
@@ -188,11 +237,14 @@ class LocalModelManager:
                     await self._download_voice(client, spec, job)
             job.update(status="ready", progress=100, message="安装完成")
         except asyncio.CancelledError:
-            job.update(status="failed", message="安装取消", error="安装已取消。")
+            job.update(status="failed", message="安装取消", error="安装已取消。", error_type="CancelledError")
             raise
         except Exception as exc:
-            job.update(status="failed", message="安装失败", error=str(exc) or type(exc).__name__)
+            job.update(status="failed", message="安装失败", error=str(exc) or type(exc).__name__,
+                       error_type=type(exc).__name__)
         finally:
+            outcome = "cancelled" if job.get("error_type") == "CancelledError" else job["status"]
+            self.event_log.record("model.install", outcome, int((monotonic() - started) * 1000), kind=spec.kind)
             self._tasks.pop(spec.id, None)
 
     async def _pull(self, client: httpx.AsyncClient, spec: LocalModelSpec, job: dict) -> None:

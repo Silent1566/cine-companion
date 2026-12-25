@@ -1,6 +1,7 @@
 """Local AI Hub API."""
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.local_ai.manager import LocalModelManager
@@ -30,6 +31,13 @@ async def status(request: Request, refresh: bool = False) -> dict:
 @router.post("/detect")
 async def detect(request: Request) -> dict:
     return await _manager(request).get_status(refresh=True)
+
+
+@router.get("/diagnostics")
+async def diagnostics(request: Request) -> JSONResponse:
+    report = await _manager(request).diagnostics()
+    report["version"] = request.app.version
+    return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/install")

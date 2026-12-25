@@ -229,6 +229,158 @@ async def test_tool_round_limit_always_streams_final_synthesis(tmp_path: Path) -
     ]
 
 
+async def test_native_caps_a_burst_and_pairs_every_call_id(tmp_path: Path) -> None:
+    class CountingTools(FakeTools):
+        active = peak = 0
+
+        async def execute_tool(self, name: str, arguments: dict) -> McpToolResult:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0)
+            self.active -= 1
+            return await super().execute_tool(name, arguments)
+
+    calls = tuple(ToolCall(f"c{i}", "web__search", {"query": q})
+                  for i, q in enumerate(["a", "a", "b", "c", *"defghijk"]))
+    llm = NativeLLM([ToolTurnResponse(tool_calls=calls), ToolTurnResponse()])
+    tools = CountingTools()
+    _, result, events = await _turn(tmp_path, llm, tools)
+    assert [args["query"] for _, args in tools.calls] == ["a", "b", "c"]
+    assert 1 < tools.peak <= 3 and tools.active == 0
+    assert len(llm.calls) == 1 and result["full_text"] == "根据已核实资料回答。"
+    messages = llm.stream_calls[0][1]
+    assert [c["id"] for c in messages[-13]["tool_calls"]] == [c.id for c in calls]
+    replies = [m for m in messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in replies] == [c.id for c in calls]
+    assert all(m["content"] for m in replies) and "Verified result" in replies[0]["content"]
+    assert all("Verified result" not in m["content"] for m in replies[4:])
+    for status in ("running", "done"):
+        assert [d["call_id"] for k, d in events if k == "tool.call" and d["status"] == status] == ["c0", "c2", "c3"]
+
+
+async def test_native_deduplicates_and_counts_across_rounds_not_turns(tmp_path: Path) -> None:
+    first = ToolCall("first", "web__search", {"query": "facts", "filter": {"year": 2020, "lang": "zh"}})
+    repeat = ToolCall("repeat", "web__search", {"filter": {"lang": "zh", "year": 2020}, "query": "facts"})
+    llm = NativeLLM([
+        ToolTurnResponse(tool_calls=(first,)),
+        ToolTurnResponse(tool_calls=(repeat, ToolCall("other", "builtin__search_media", first.arguments),
+                                     ToolCall("last", "web__search", {"query": "cast"}),
+                                     ToolCall("excess", "web__search", {"query": "director"}))),
+        ToolTurnResponse(tool_calls=(first,)),
+        ToolTurnResponse(tool_calls=(repeat,)),
+    ])
+    tools = FakeTools()
+    app, _, _ = await _turn(tmp_path, llm, tools, max_tool_rounds=2)
+    assert tools.calls == [(first.name, first.arguments), ("builtin__search_media", first.arguments),
+                           ("web__search", {"query": "cast"})]
+    assert [m["tool_call_id"] for m in llm.stream_calls[0][1] if m["role"] == "tool"] == [
+        "first", "repeat", "other", "last", "excess",
+    ]
+    await app.state.chat_orchestrator.handle_chat_turn("persona-default", "session", "重新查一下")
+    assert len(tools.calls) == 4 and tools.calls[-1] == (first.name, first.arguments)
+
+
+async def test_custom_tools_keep_serial_order_even_with_search_in_name(tmp_path: Path) -> None:
+    actions = []
+
+    class CustomTools(FakeTools):
+        async def execute_tool(self, name: str, arguments: dict) -> McpToolResult:
+            actions.append("start:" + name)
+            await asyncio.sleep(0)
+            actions.append("end:" + name)
+            return await super().execute_tool(name, arguments)
+
+    tools = CustomTools(specs=[*_specs(), McpToolSpec("custom__save_search", "save_search", "custom", "Save")])
+    llm = NativeLLM([ToolTurnResponse(tool_calls=(
+        ToolCall("write", "custom__save_search", {"query": "film"}),
+        ToolCall("read", "web__search", {"query": "film"}),
+    ))])
+    await _turn(tmp_path, llm, tools, max_tool_rounds=1)
+    assert actions == ["start:custom__save_search", "end:custom__save_search", "start:web__search", "end:web__search"]
+
+
+@pytest.mark.parametrize("mode", ["native", "legacy", "unsupported", "discovery", "planning"])
+async def test_tool_timeout_still_streams_with_completed_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    monkeypatch.setattr(ChatOrchestrator, "_TOOL_BUDGET_SECONDS", 0.1, raising=False)
+    cancelled = asyncio.Event()
+
+    async def hang() -> None:
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    class PartialTools(FakeTools):
+        async def list_available_tools(self, **kwargs: Any):
+            if mode == "discovery":
+                await hang()
+            return await super().list_available_tools(**kwargs)
+
+        async def execute_tool(self, name: str, arguments: dict) -> McpToolResult:
+            if name == "web__search" and mode != "planning":
+                await hang()
+            return await super().execute_tool(name, arguments)
+
+    class PlanningLLM(NativeLLM):
+        async def complete_with_tools(self, *args: Any) -> ToolTurnResponse:
+            if self.calls:
+                await hang()
+            return await super().complete_with_tools(*args)
+
+    response = ToolTurnResponse(tool_calls=(
+        ToolCall("slow", "web__search", {"query": "film"}),
+        ToolCall("fast", "builtin__search_media", {"q": "film"}),
+    ))
+    llm = LegacyLLM() if mode == "legacy" else PlanningLLM([ToolCallingUnsupported() if mode == "unsupported" else response])
+    _, result, events = await asyncio.wait_for(_turn(tmp_path, llm, PartialTools(), "查一下影片"), 2)
+    assert cancelled.is_set() and not result["interrupted"] and result["full_text"]
+    calls = [d for k, d in events if k == "tool.call"]
+    messages = llm.stream_calls[0][1]
+    if mode == "discovery":
+        assert not calls and not llm.calls and "工具返回" not in messages[0]["content"]
+        return
+    if mode == "planning":
+        assert [m["tool_call_id"] for m in messages[-2:]] == ["slow", "fast"]
+        assert all("Verified result" in m["content"] for m in messages[-2:])
+        return
+    assert [d["status"] for d in calls] == ["running", "running", "done", "error"]
+    assert calls[0]["call_id"] == calls[3]["call_id"] and calls[1]["call_id"] == calls[2]["call_id"]
+    assert "超时" in calls[-1]["summary"]
+    if mode == "native":
+        assert [m["tool_call_id"] for m in messages[-2:]] == ["slow", "fast"]
+        assert "超时" in messages[-2]["content"] and "Verified result" in messages[-1]["content"]
+    else:
+        assert "Verified result" in messages[0]["content"] and "超时" in messages[0]["content"]
+
+
+async def test_discovery_and_fc_rounds_share_one_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+
+    class TimedTools(FakeTools):
+        async def list_available_tools(self, **kwargs: Any):
+            nonlocal elapsed
+            elapsed += 5
+            return await super().list_available_tools(**kwargs)
+
+        async def execute_tool(self, name: str, arguments: dict) -> McpToolResult:
+            nonlocal elapsed
+            elapsed += 4
+            return await super().execute_tool(name, arguments)
+
+    llm = NativeLLM([ToolTurnResponse(tool_calls=(ToolCall(q, "web__search", {"query": q}),))
+                     for q in ("a", "b", "c")])
+    tools = TimedTools()
+    _, result, _ = await _turn(tmp_path, llm, tools)
+    assert [args["query"] for _, args in tools.calls] == ["a", "b"]
+    assert len(llm.calls) == 2 and result["full_text"]
+    assert "Verified result" in llm.stream_calls[0][1][-1]["content"]
+
+
 @pytest.mark.parametrize("native_unsupported", [False, True])
 async def test_non_fc_movie_lookup_emits_events_and_grounded_stream(tmp_path: Path, native_unsupported: bool) -> None:
     llm = NativeLLM([ToolCallingUnsupported()]) if native_unsupported else LegacyLLM()
@@ -315,7 +467,7 @@ async def test_unknown_native_tool_is_not_executed(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("native", [False, True])
 async def test_cancel_event_interrupts_slow_tool_and_preserves_next_turn(tmp_path: Path, native: bool) -> None:
-    started, canceled = asyncio.Event(), asyncio.Event()
+    started, canceled = asyncio.Event(), []
 
     class SlowTools(FakeTools):
         async def execute_tool(self, name: str, arguments: dict) -> McpToolResult:
@@ -323,7 +475,7 @@ async def test_cancel_event_interrupts_slow_tool_and_preserves_next_turn(tmp_pat
             try:
                 await asyncio.Future()
             finally:
-                canceled.set()
+                canceled.append(name)
 
     llm = NativeLLM([ToolTurnResponse(tool_calls=(ToolCall("slow", "web__search", {"query": "facts"}),))]) if native else LegacyLLM()
     app = _app(tmp_path, llm, SlowTools())
@@ -341,10 +493,14 @@ async def test_cancel_event_interrupts_slow_tool_and_preserves_next_turn(tmp_pat
         await asyncio.wait_for(started.wait(), 2)
         cancel.set()
         result = await asyncio.wait_for(task, 2)
-        assert canceled.is_set() and result["interrupted"] is True
+        assert sorted(canceled) == (["web__search"] if native else ["builtin__search_media", "web__search"])
+        assert result["interrupted"] is True
         assert events[-2][0] == "avatar.command" and events[-2][1]["speaking"] is False
         assert events[-1][0] == "chat.done" and events[-1][1]["interrupted"] is True
-        assert [data["status"] for kind, data in events if kind == "tool.call"] == ["running", "error"]
+        calls = [d for k, d in events if k == "tool.call"]
+        assert len(calls) == 2 * len(canceled)
+        for call_id in {d["call_id"] for d in calls}:
+            assert [d["status"] for d in calls if d["call_id"] == call_id] == ["running", "error"]
     finally:
         if not task.done():
             task.cancel()

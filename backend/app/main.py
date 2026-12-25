@@ -69,6 +69,7 @@ def create_app(
     app.state.db = db
     app.state.model_router = model_router
     app.state.local_ai_manager = local_ai_manager
+    app.state.diagnostic_log = local_ai_manager.event_log
     app.state.plugin_manager = plugin_manager
     voice_service = VoiceService(
         model_router, tts_override=tts_override, stt_override=stt_override,

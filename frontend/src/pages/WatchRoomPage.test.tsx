@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, type Persona } from "../api/client";
 import type { WatchSession, WatchSessionEndResponse } from "../api/watchTypes";
+import * as frameDiff from "../watch/frameDiff";
 import { WatchRoomController, WatchRoomPage, WatchRoomView, watchRoomWsUrl } from "./WatchRoomPage";
 
 const personas: Persona[] = [
@@ -71,6 +72,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   for (const room of controllers.splice(0)) room.dispose();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -248,6 +250,95 @@ describe("watch room resource races", () => {
   });
 });
 
+
+describe("keyframe vision feedback", () => {
+  beforeEach(() => {
+    vi.spyOn(frameDiff, "captureVideoKeyframe").mockReturnValue({
+      grid: new Uint8Array(64), frameHash: "frame", diffScore: 0.8, imageBase64: "ZmFrZQ==",
+    });
+  });
+
+  it("shows sent, not read, until feedback arrives and never queues frames or attaches them to chat", async () => {
+    const { room, socket } = await startRoom();
+    const video = localVideo();
+    room.attachVideo(video);
+    room.captureFrame("user_ask");
+    const pending = renderRoom(room);
+    expect(pending).toContain("已发送 1 帧");
+    expect(pending).toContain("等待识别结果");
+    expect(pending.split("</button>").find(part => part.includes("看一眼当前画面"))).toContain('disabled=""');
+    expect(pending).not.toContain("已返回画面描述");
+    room.captureFrame("user_ask");
+    room.captureFrame();
+    room.updateSetup({ draftChat: "聊聊刚才的字幕" });
+    room.sendChat();
+    expect(socket.messages.filter(message => message.type === "watch.keyframe")).toHaveLength(1);
+    expect(socket.messages.at(-1)?.type).toBe("chat.send");
+    const result = { watch_session_id: "watch-1", status: "ready", position_ms: 600000, duration_ms: 123 };
+    for (const invalid of [{ watch_session_id: "other" }, { status: "unknown" }, { position_ms: 599000 }, { duration_ms: -1 }]) {
+      socket.receive("watch.vision", { ...result, ...invalid });
+    }
+    expect(renderRoom(room)).toContain("等待识别结果");
+    socket.receive("watch.vision", result);
+    const ready = renderRoom(room);
+    expect(ready).toContain("已返回画面描述");
+    expect(ready).toContain("硬字幕可能漏读");
+    expect(ready).toContain("123 ms");
+    video.currentTime = 590;
+    room.captureFrame("user_ask");
+    socket.receive("watch.vision", result);
+    expect(renderRoom(room)).toContain("等待识别结果");
+    socket.receive("watch.vision", { ...result, position_ms: 590000, status: "failed" });
+    socket.receive("watch.vision", result);
+    expect(renderRoom(room)).toContain("识别失败");
+  });
+
+  it.each([
+    ["unavailable", "未配置视觉模型"], ["timeout", "识别超时"], ["failed", "检查模型是否支持图片"],
+    ["empty", "未返回画面描述"], ["duplicate", "未重复识别"],
+  ])("renders %s without exposing raw provider text", async (status, hint) => {
+    const { room, socket } = await startRoom();
+    room.attachVideo(localVideo());
+    room.captureFrame("user_ask");
+    socket.receive("watch.vision", { watch_session_id: "watch-1", position_ms: 600000, status, duration_ms: 0, error: "private error" });
+    const html = renderRoom(room);
+    expect(html).toContain(hint);
+    expect(html).not.toContain("private error");
+    expect(html).not.toContain("等待识别结果");
+  });
+
+  it("pauses automatic window uploads while waiting or unconfigured and permits a manual retry", async () => {
+    vi.useFakeTimers();
+    const track = { stop: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia: vi.fn().mockResolvedValue({ getTracks: () => [track], getVideoTracks: () => [track] }) } });
+    const room = createRoom();
+    room.updateSetup({ mode: "capture", captureProgress: "10:00" });
+    await room.startSession();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.open();
+    room.attachVideo(localVideo());
+    const frames = () => socket.messages.filter(message => message.type === "watch.keyframe");
+    vi.advanceTimersByTime(6000);
+    expect(frames()).toHaveLength(1);
+    socket.receive("watch.vision", { watch_session_id: "watch-1", position_ms: frames()[0].payload.position_ms, status: "unavailable", duration_ms: 12 });
+    vi.advanceTimersByTime(6000);
+    expect(renderRoom(room)).toContain('<small role="status">10:00 · 未配置视觉模型');
+    expect(frames()).toHaveLength(1);
+    room.captureFrame("user_ask");
+    expect(frames()).toHaveLength(2);
+  });
+
+  it("releases a pending capture on legacy servers without inventing a recognition outcome", async () => {
+    vi.useFakeTimers();
+    const { room, socket } = await startRoom();
+    room.attachVideo(localVideo());
+    room.captureFrame("user_ask");
+    vi.advanceTimersByTime(21000);
+    expect(renderRoom(room)).toContain("未收到识别反馈");
+    room.captureFrame("user_ask");
+    expect(socket.messages.filter(message => message.type === "watch.keyframe")).toHaveLength(2);
+  });
+});
 
 describe("screen capture and watch diary", () => {
   it("requests a video-only display stream, aligns external progress and releases tracks on cleanup", async () => {

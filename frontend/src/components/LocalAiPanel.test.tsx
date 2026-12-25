@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api, type LocalAiStatusResponse, type LocalInstallJob, type LocalModelItem } from "../api/client";
-import { formatModelSize, getJobForModel, LocalAiCatalog, LocalAiPanel, selectRecommendedModel, watchInstallJobs } from "./LocalAiPanel";
+import { downloadDiagnostics, formatModelSize, getJobForModel, LocalAiCatalog, LocalAiPanel, selectRecommendedModel, startModelDownload, watchInstallJobs } from "./LocalAiPanel";
 
 const base: LocalModelItem = {
   id: "q4", name: "Qwen3.5-4B", kind: "llm", tier: "best_value", tier_label: "高性价比", engine: "ollama",
@@ -36,12 +36,36 @@ const status: LocalAiStatusResponse = {
   jobs: [],
   active_routing: { chat_model: "", chat_provider: "", memory_model: "qwen3.5:2b", tts_provider: "", stt_provider: "" },
 };
+const offline = { ...status, hardware: { ...status.hardware, ollama_running: false } };
 
 function catalog(changes: Partial<LocalAiStatusResponse> = {}) {
   return renderToStaticMarkup(<LocalAiCatalog status={{ ...status, ...changes }} onAction={() => undefined} />);
 }
 
 describe("local AI catalog", () => {
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+  it("downloads the privacy-safe report as JSON without sending it elsewhere", async () => {
+    vi.useFakeTimers();
+    const create = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
+    const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const anchor = { href: "", download: "", click: vi.fn() };
+    vi.stubGlobal("document", { createElement: () => anchor });
+    const report = {
+      schema_version: 1 as const, version: "0.1.0", generated_at: "2026-01-01T00:00:00.000Z",
+      hardware: { cpu: "CPU", ram_gb: 16, gpu_name: "GPU", vram_gb: 6, recommended_llm_id: "q4", ollama_installed: false, ollama_running: false, lmstudio_running: false, sherpa_onnx_available: false },
+      models: [], jobs: [], recent_events: [{ at: "2026-01-01T00:00:00Z", event: "tool.call", status: "done" }], privacy: "safe",
+    };
+    downloadDiagnostics(report);
+    expect(create).toHaveBeenCalledOnce();
+    expect(anchor.click).toHaveBeenCalledOnce();
+    expect(anchor.download).toBe("cine-companion-diagnostics-2026-01-01T00-00-00Z.json");
+    expect(JSON.parse(await (create.mock.calls[0][0] as Blob).text())).toEqual(report);
+    expect(revoke).not.toHaveBeenCalled();
+    vi.runAllTimers();
+    expect(revoke).toHaveBeenCalledWith("blob:test");
+  });
+
   it("formats model sizes without rounding small speech packs down to zero", () => {
     expect(formatModelSize(2560)).toBe("2.5 GB");
     expect(formatModelSize(480)).toBe("480 MB");
@@ -80,6 +104,27 @@ describe("local AI catalog", () => {
     expect(stopped).toContain("ollama.com/download");
   });
 
+  it("keeps offline model downloads actionable without enabling activation", () => {
+    const html = catalog({ ...offline, models: [base] });
+    const button = html.match(/<button[^>]*>/)?.[0];
+    expect(button).toBeDefined();
+    expect(button).not.toContain("disabled");
+    expect(html).toContain("检测并下载");
+    const installed = catalog({ ...offline, models: [light] });
+    expect(installed).toMatch(/<button[^>]*disabled[^>]*>设为对话模型/);
+  });
+
+  it.each([true, false])("guides only the selected card when ollama_installed is %s", installed => {
+    const latest = { ...offline, hardware: { ...offline.hardware, ollama_installed: installed } };
+    const html = renderToStaticMarkup(<LocalAiCatalog status={latest} setupModelId="q4" onAction={() => undefined} />);
+    const card = html.split(`aria-label="${base.name}"`)[1].split("</article>")[0];
+    expect(card).toContain("影伴后端主机");
+    expect(card).toContain(installed ? "已安装但未启动" : "未安装");
+    expect(card).toContain('href="https://ollama.com/download"');
+    expect(card).toContain("检测并继续下载");
+    expect(html.match(/检测并继续下载/g)).toHaveLength(1);
+  });
+
   it("orders all tiers, distinguishes best value from device fit and exposes both routing actions", () => {
     const html = catalog();
     const names = ["Qwen3.5-2B", "Qwen3.5-4B", "Qwen3.5-9B", "Qwen4-35B-A3B", "Kokoro v1.1"];
@@ -110,6 +155,52 @@ describe("local AI catalog", () => {
     const failure = catalog({ models: [base], jobs: [{ ...job, status: "failed", error: "磁盘空间不足" }] });
     expect(failure).toContain("磁盘空间不足");
     expect(failure).toContain("一键下载安装");
+  });
+});
+
+describe("local model download", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("installs directly when Ollama is online", async () => {
+    const detect = vi.spyOn(api, "detectLocalAi").mockResolvedValue(status);
+    const install = vi.spyOn(api, "installLocalModel").mockResolvedValue(job);
+    await startModelDownload("q4", status, () => true);
+    expect(detect).not.toHaveBeenCalled();
+    expect(install).toHaveBeenCalledExactlyOnceWith("q4");
+  });
+
+  it("detects once per click and only installs the selected model after recovery", async () => {
+    const detect = vi.spyOn(api, "detectLocalAi").mockResolvedValueOnce(offline).mockResolvedValue(status);
+    const install = vi.spyOn(api, "installLocalModel").mockResolvedValue(job);
+    const apply = vi.fn(() => true);
+    await startModelDownload("q4", offline, apply);
+    expect(detect).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledWith(offline);
+    expect(install).not.toHaveBeenCalled();
+    await startModelDownload("q4", offline, apply);
+    expect(detect).toHaveBeenCalledTimes(2);
+    expect(apply).toHaveBeenLastCalledWith(status);
+    expect(install).toHaveBeenCalledExactlyOnceWith("q4");
+  });
+
+  it("never submits to a changed service or duplicates an existing download", async () => {
+    const detect = vi.spyOn(api, "detectLocalAi").mockResolvedValue(status);
+    const install = vi.spyOn(api, "installLocalModel").mockResolvedValue(job);
+    await startModelDownload("q4", offline, () => false);
+    detect.mockResolvedValueOnce({ ...status, jobs: [job] });
+    await startModelDownload("q4", offline, () => true);
+    detect.mockResolvedValueOnce({ ...status, models: [{ ...base, installed: true }] });
+    await startModelDownload("q4", offline, () => true);
+    expect(install).not.toHaveBeenCalled();
+  });
+
+  it("allows another attempt after a failed detection or install", async () => {
+    vi.spyOn(api, "detectLocalAi").mockRejectedValueOnce(new Error("检测失败")).mockResolvedValue(status);
+    const install = vi.spyOn(api, "installLocalModel").mockRejectedValueOnce(new Error("下载失败")).mockResolvedValue(job);
+    await expect(startModelDownload("q4", offline, () => true)).rejects.toThrow("检测失败");
+    expect(install).not.toHaveBeenCalled();
+    await expect(startModelDownload("q4", offline, () => true)).rejects.toThrow("下载失败");
+    await expect(startModelDownload("q4", status, () => true)).resolves.toEqual(job);
   });
 });
 

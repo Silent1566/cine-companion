@@ -82,6 +82,7 @@ async def hub(tmp_path, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         manager = LocalModelManager(db, routes, tmp_path, http_client=client)
         app.state.local_ai_manager = manager
+        state.manager = manager
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                      base_url="http://test/api/v1/local-ai/") as api:
             state.api = api
@@ -253,6 +254,41 @@ async def test_bad_job_model_and_missing_voice_install_are_not_routed(hub):
         assert (await hub.api.post(action, json={"model_id": "unknown"})).is_client_error
     assert (await hub.api.post("activate", json={"model_id": STT})).is_client_error
     assert hub.routes.get_configured_slot("stt") is None
+
+
+async def test_download_diagnostics_include_safe_install_state_without_paths_or_raw_errors(hub):
+    hub.offline = True
+    job = await install(hub.api, LLM)
+    assert job["status"] == "failed"
+
+    response = await hub.api.get("diagnostics")
+    assert response.status_code == 200
+    report = response.json()
+    assert report["schema_version"] == 1
+    assert report["hardware"]["ollama_running"] is False
+    assert report["jobs"] == [{
+        "model_id": LLM, "kind": "llm", "status": "failed", "progress": 0,
+        "phase": "安装失败", "error_type": "RuntimeError",
+    }]
+    assert "local_path" not in str(report)
+    assert "127.0.0.1" not in str(report)
+    assert "not listening" not in str(report)
+    assert response.headers["cache-control"] == "no-store"
+    assert report["recent_events"][-1]["event"] == "model.install"
+    assert report["recent_events"][-1]["status"] == "failed"
+
+
+async def test_diagnostics_never_export_remote_progress_text_or_exception_names(hub):
+    await hub.api.get("status")
+    hub.manager._jobs[LLM] = {
+        "model_id": LLM, "kind": "llm", "status": "downloading", "progress": 9,
+        "message": "private-url/secret", "error": "private-path", "error_type": "private-id",
+    }
+    report = (await hub.api.get("diagnostics")).json()
+    assert report["jobs"][0]["phase"] == "正在下载"
+    assert "private" not in str(report)
+    hub.manager._jobs[LLM]["status"] = "failed"
+    assert "private" not in (await hub.api.get("diagnostics")).text
 
 
 @pytest.mark.parametrize("kokoro", [True, False])

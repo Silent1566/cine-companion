@@ -16,6 +16,16 @@ const MODES: Array<{ value: ProactiveMode; label: string; description: string }>
 const EMOTIONS: AvatarEmotion[] = ["neutral", "happy", "amused", "surprised", "thinking", "touched", "annoyed", "sleepy"];
 const EMOTION_LABELS: Record<AvatarEmotion, string> = { neutral: "陪你看", happy: "很开心", amused: "会心一笑", surprised: "有些惊讶", thinking: "在想了", touched: "被打动了", annoyed: "有点在意", sleepy: "放松陪你" };
 
+const VISION_HINTS = {
+  ready: "已返回画面描述。硬字幕可能漏读，准确对白建议导入字幕文件。",
+  unavailable: "未配置视觉模型，请在配置中心选择支持图片的模型后重试。",
+  timeout: "画面识别超时，请稍后重试。",
+  failed: "画面识别失败，请检查模型是否支持图片及服务连接。",
+  empty: "未返回画面描述，请暂停在清晰画面后再试。",
+  duplicate: "画面相同，未重复识别。需要时可点「看一眼当前画面」。",
+};
+type VisionStatus = keyof typeof VISION_HINTS;
+
 interface CompanionActivity { stage?: ChatTurnStage; emotion: AvatarEmotion; speaking: boolean }
 interface RoomChatMessage { id: string; role: "user" | "assistant"; personaId?: string; name: string; text: string; playbackMs: number; streaming?: boolean }
 interface RoomDanmaku extends DanmakuItem { lane: number }
@@ -48,6 +58,7 @@ export interface WatchRoomState {
   captureActive: boolean;
   captureStarting: boolean;
   captureStats: { uploaded: number; skipped: number; lastDiff: number | null };
+  vision: { positionMs: number; status: "waiting" | "unconfirmed" | VisionStatus; durationMs?: number } | null;
   danmakuEnabled: boolean;
   danmaku: RoomDanmaku[];
   messages: RoomChatMessage[];
@@ -74,7 +85,7 @@ function initialState(options: WatchRoomOptions): WatchRoomState {
     mode: "local", title: "", season: "", episode: "", captureProgress: "0:00", personas, selectedPersonaIds: selected ? [selected] : [], loadingPersonas: false,
     videoUrl: null, videoName: "", subtitleName: "", subtitlesText: "", cues: [], phase: "setup", session: null, busy: false, error: null, notice: null,
     connection: "offline", proactiveMode: "balanced", positionMs: 0, durationMs: 0, durationWatchedMs: 0, isPlaying: false, captureActive: false, captureStarting: false,
-    captureStats: { uploaded: 0, skipped: 0, lastDiff: null }, danmakuEnabled: true, danmaku: [], messages: [], activity: {}, suggestion: null,
+    captureStats: { uploaded: 0, skipped: 0, lastDiff: null }, vision: null, danmakuEnabled: true, danmaku: [], messages: [], activity: {}, suggestion: null,
     chatOpen: true, draftChat: "", targetPersonaId: "", userRating: "", notes: "", result: null, diaryDrafts: {}, savingDiaryId: null, savedDiaryIds: [],
   };
 }
@@ -210,7 +221,7 @@ export class WatchRoomController {
       for (const track of stream.getVideoTracks()) track.addEventListener("ended", this.onCaptureEnded);
       this.previousGrid = null;
       this.lastUploadAt = -Infinity;
-      this.update({ captureActive: true, error: null });
+      this.update({ captureActive: true, vision: null, error: null });
       this.attachVideo(this.video);
     } catch {
       if (!this.disposed && request === this.captureRead) this.update({ error: "没有开始共享画面。请重新选择窗口并允许共享，或改用本地放映室。" });
@@ -224,7 +235,7 @@ export class WatchRoomController {
     this.captureBase = this.state.positionMs;
     this.captureAnchor = Date.now();
     this.releaseStream();
-    this.update({ captureActive: false, captureStarting: false, isPlaying: false });
+    this.update({ captureActive: false, captureStarting: false, isPlaying: false, vision: null });
   }
   attachVideo = (video: HTMLVideoElement | null): void => {
     this.video = video;
@@ -280,7 +291,7 @@ export class WatchRoomController {
   connectSocket(): void {
     if (!this.state.session || this.state.phase !== "watching" || this.disposed) return;
     this.closeSocket();
-    this.update({ connection: "connecting", error: null });
+    this.update({ connection: "connecting", vision: null, error: null });
     try {
       const socket = new WebSocket(watchRoomWsUrl(this.options.baseUrl ?? "", this.state.session.id, this.options.token ?? ""));
       this.socket = socket;
@@ -304,6 +315,10 @@ export class WatchRoomController {
   syncPlayback(force = false): void {
     if (this.state.phase !== "watching" || !this.state.session || this.disposed) return;
     const now = Date.now();
+    // Older servers do not send watch.vision. A missing reply is not a model timeout.
+    if (this.state.vision?.status === "waiting" && now - this.lastUploadAt >= 20_000) {
+      this.update({ vision: { ...this.state.vision, status: "unconfirmed" } });
+    }
     let positionMs = this.state.positionMs;
     let durationMs = this.state.durationMs;
     let isPlaying = this.state.isPlaying;
@@ -346,6 +361,7 @@ export class WatchRoomController {
     this.syncPlayback(true);
   }
   captureFrame(reason: "change" | "user_ask" = "change"): void {
+    if (this.state.vision?.status === "waiting" || (reason === "change" && this.state.vision?.status === "unavailable")) return;
     if (this.state.phase !== "watching" || !this.video || this.state.connection !== "online") {
       if (reason === "user_ask") this.update({ error: "请先加载画面并连接房间，再让影伴看一眼。" }); return;
     }
@@ -361,7 +377,10 @@ export class WatchRoomController {
       if (!this.send("watch.keyframe", { watch_session_id: this.state.session!.id, position_ms: this.state.positionMs, image_base64: frame.imageBase64, frame_hash: frame.frameHash, diff_score: frame.diffScore, reason })) return;
       this.previousGrid = frame.grid;
       this.lastUploadAt = now;
-      this.update({ captureStats: { ...this.state.captureStats, uploaded: this.state.captureStats.uploaded + 1, lastDiff: frame.diffScore }, notice: reason === "user_ask" ? "这一帧已交给影伴，一起聊聊眼前的画面。" : this.state.notice });
+      this.update({
+        captureStats: { ...this.state.captureStats, uploaded: this.state.captureStats.uploaded + 1, lastDiff: frame.diffScore },
+        vision: { positionMs: this.state.positionMs, status: "waiting" },
+      });
     } catch { this.update({ error: "没有采到当前画面。请重新选择共享窗口，或检查视频是否正常播放。" }); }
   }
 
@@ -398,6 +417,16 @@ export class WatchRoomController {
     const payload = record(envelope?.payload);
     if (!envelope || !payload || !this.state.session || this.state.phase !== "watching") return;
     if (typeof payload.watch_session_id === "string" && payload.watch_session_id !== this.state.session.id) return;
+    if (envelope.type === "watch.vision") {
+      const pending = this.state.vision;
+      const { status, duration_ms: durationMs } = payload;
+      // Match the in-flight frame, not the highest timestamp: playback can rewind.
+      if (payload.watch_session_id !== this.state.session.id || pending?.status !== "waiting" || payload.position_ms !== pending.positionMs
+        || typeof status !== "string" || !Object.hasOwn(VISION_HINTS, status)
+        || typeof durationMs !== "number" || !Number.isSafeInteger(durationMs) || durationMs < 0) return;
+      this.update({ vision: { positionMs: pending.positionMs, status: status as VisionStatus, durationMs } });
+      return;
+    }
     const personaId = typeof payload.persona_id === "string" ? payload.persona_id : this.state.session.persona_id;
     const name = typeof payload.persona_name === "string" ? payload.persona_name : this.nameFor(personaId);
     if (envelope.type === "danmaku.push" && typeof payload.text === "string" && payload.text.trim()) {
@@ -591,10 +620,17 @@ function RoomChat({ state, controller }: { state: WatchRoomState; controller: Wa
 
 function ActiveTheater({ state, controller }: { state: WatchRoomState; controller: WatchRoomController }) {
   const media = state.session!.media_ref;
+  const { vision } = state;
   return <>
     <div className="watch-session-header"><div><h2>{media.title}</h2><p>{media.season != null ? `第 ${media.season} 季 ` : ""}{media.episode != null ? `第 ${media.episode} 集 · ` : ""}{state.mode === "local" ? "本地放映室" : "窗口/屏幕陪看"}<span> · {formatPosition(state.positionMs)}{state.durationMs ? ` / ${formatPosition(state.durationMs)}` : ""}</span></p></div><div className="watch-session-actions"><ModeControl state={state} controller={controller} /><button className="watch-icon-button" type="button" aria-label={state.chatOpen ? "收起房间聊天" : "打开房间聊天"} aria-expanded={state.chatOpen} onClick={() => controller.updateSetup({ chatOpen: !state.chatOpen })}><MessageCircle size={19} /></button></div></div>
     <div className={`watch-theater-layout${state.chatOpen ? " with-chat" : ""}`}><main className="watch-theater-main"><WatchViewport state={state} controller={controller} /><ControlSuggestion state={state} controller={controller} />
-      <div className="watch-playback-toolbar"><label className="watch-danmaku-toggle"><input type="checkbox" checked={state.danmakuEnabled} onChange={event => controller.updateSetup({ danmakuEnabled: event.target.checked })} />浮动弹幕</label><button className="watch-button watch-button-quiet" type="button" disabled={state.connection !== "online" || (state.mode === "capture" && !state.captureActive)} onClick={() => controller.captureFrame("user_ask")}><Eye size={15} />看一眼当前画面</button><span className="watch-frame-stats" title="8×8 亮度帧差阈值 12%，两次自动上传至少间隔 3 秒">已上传 {state.captureStats.uploaded} 帧 · 跳过 {state.captureStats.skipped} 帧{state.captureStats.lastDiff !== null ? ` · 上次变化 ${Math.round(state.captureStats.lastDiff * 100)}%` : ""}</span></div>
+      <div className="watch-playback-toolbar"><label className="watch-danmaku-toggle"><input type="checkbox" checked={state.danmakuEnabled} onChange={event => controller.updateSetup({ danmakuEnabled: event.target.checked })} />浮动弹幕</label>
+        <button className="watch-button watch-button-quiet" type="button" disabled={state.connection !== "online" || vision?.status === "waiting" || (state.mode === "capture" && !state.captureActive)} onClick={() => controller.captureFrame("user_ask")}><Eye size={15} />看一眼当前画面</button>
+        <span className="watch-frame-stats" title="8×8 亮度帧差阈值 12%，两次自动上传至少间隔 3 秒">已发送 {state.captureStats.uploaded} 帧 · 跳过 {state.captureStats.skipped} 帧{state.captureStats.lastDiff !== null ? ` · 上次变化 ${Math.round(state.captureStats.lastDiff * 100)}%` : ""}</span>
+        {vision && <small role="status">{formatPosition(vision.positionMs)} · {vision.status === "waiting" ? "等待识别结果，返回后再问这一帧。"
+          : vision.status === "unconfirmed" ? "未收到识别反馈，请检查连接或重试。"
+          : `${VISION_HINTS[vision.status]}（${vision.durationMs} ms）`}</small>}
+      </div>
       {state.mode === "capture" && <div className="watch-capture-alignment"><label>对齐原影片进度<input value={state.captureProgress} placeholder="分:秒" aria-label="原影片当前进度" onChange={event => controller.updateSetup({ captureProgress: event.target.value })} /></label><button className="watch-button watch-button-quiet" type="button" onClick={() => controller.alignCaptureProgress()}>对齐进度</button><button className="watch-button watch-button-quiet" type="button" disabled={!state.captureActive} onClick={() => controller.setCapturePlaying(!state.isPlaying)}>{state.isPlaying ? <Pause size={14} /> : <Play size={14} />}{state.isPlaying ? "我暂停了" : "我继续播放了"}</button><button className="watch-text-button" type="button" onClick={() => void controller.startCapture()}>{state.captureActive ? "换个共享窗口" : "重新共享窗口"}</button><p>暂停、回退请在原播放器操作，再同步这里的进度。</p></div>}
       <CompanionStrip state={state} />
       <section className="watch-end-section"><details><summary>给这次陪看留句话（可选）</summary><div className="watch-end-fields"><label className="watch-field">你的评分（0–10）<input type="number" min="0" max="10" step="0.5" value={state.userRating} placeholder="可以先不打分" onChange={event => controller.updateSetup({ userRating: event.target.value })} /></label><label className="watch-field">想记下的感受<textarea rows={2} maxLength={1000} value={state.notes} placeholder="一个片段、一句话，或此刻的心情" onChange={event => controller.updateSetup({ notes: event.target.value })} /></label></div></details><button className="watch-button watch-button-secondary" type="button" disabled={state.busy} aria-busy={state.busy} onClick={() => void controller.endSession()}><Heart size={16} />{state.busy ? "正在整理共同回忆…" : "结束陪看并生成手账"}</button></section>

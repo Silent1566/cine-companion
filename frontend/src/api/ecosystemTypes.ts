@@ -64,6 +64,20 @@ export interface LocalAiStatusResponse {
   };
 }
 
+export interface LocalAiDiagnostics {
+  schema_version: 1;
+  version: string;
+  generated_at: string;
+  hardware: Pick<HardwareProfile,
+    "cpu" | "ram_gb" | "gpu_name" | "vram_gb" | "recommended_llm_id" |
+    "ollama_installed" | "ollama_running" | "lmstudio_running" | "sherpa_onnx_available">;
+  models: Array<Pick<LocalModelItem, "id" | "kind" | "status" | "installed" | "active_slots">>;
+  jobs: Array<{ model_id: string; kind: LocalModelKind; status: LocalInstallJob["status"];
+    progress: number; phase: string; error_type: string }>;
+  recent_events: Array<{ at: string; event: string; status: string; duration_ms?: number; kind?: string }>;
+  privacy: string;
+}
+
 export interface PluginSettingField {
   key: string;
   label: string;

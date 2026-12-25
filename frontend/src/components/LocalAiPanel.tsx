@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AudioLines, Bot, Cpu, Download, RefreshCw, Trash2 } from "lucide-react";
-import { api, type HardwareProfile, type LocalAiStatusResponse, type LocalInstallJob, type LocalModelItem } from "../api/client";
+import { api, type HardwareProfile, type LocalAiDiagnostics, type LocalAiStatusResponse, type LocalInstallJob, type LocalModelItem } from "../api/client";
 import "./LocalAiPanel.css";
 
 const tierOrder = { ultra_light: 0, best_value: 1, balanced: 2, flagship: 3 };
@@ -13,6 +13,22 @@ const labels: Record<string, string> = {
 export function formatModelSize(sizeMb: number): string {
   if (!Number.isFinite(sizeMb) || sizeMb <= 0) return "—";
   return sizeMb < 1024 ? `${Math.round(sizeMb)} MB` : `${(sizeMb / 1024).toFixed(1)} GB`;
+}
+
+export function downloadDiagnostics(report: LocalAiDiagnostics): void {
+  const date = new Date(report.generated_at).toISOString().replace(/[:]/g, "-").replace(/\.\d{3}Z$/, "Z");
+  const content = JSON.stringify(report, null, 2);
+  const blob = new Blob([content], { type: "application/json;charset=utf-8" });
+  const anchor = document.createElement("a");
+  const url = URL.createObjectURL(blob);
+  anchor.href = url;
+  anchor.download = `cine-companion-diagnostics-${date}.json`;
+  try {
+    anchor.click();
+  } finally {
+    // Let the browser start the download before releasing the object URL.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 }
 
 export function selectRecommendedModel(models: readonly LocalModelItem[]): LocalModelItem | undefined {
@@ -74,6 +90,7 @@ function HardwareStrip({ hardware: hw }: { hardware: HardwareProfile }) {
       <span className={`status-pill ${hw.sherpa_onnx_available ? "ok" : "warn"}`}>sherpa-onnx 离线语音{hw.sherpa_onnx_available ? "可用" : "不可用"}</span>
     </div>
     {!hw.ollama_running && <p className="local-ai-hint">
+      请在影伴后端主机上操作。
       {hw.ollama_installed ? "启动 Ollama 后重新检测硬件。如需重新安装，" : "安装并启动 Ollama 后重新检测硬件。安装时，"}
       可在终端运行 <code>winget install Ollama.Ollama</code> 或从 <a href="https://ollama.com/download" target="_blank" rel="noreferrer">官网下载 Ollama</a>。
     </p>}
@@ -93,25 +110,29 @@ function InstallProgress({ job, name }: { job: LocalInstallJob; name: string }) 
 type ModelAction = "install" | "delete" | "chat" | "memory" | "tts" | "stt";
 interface Actions {
   busy?: string;
+  setupModelId?: string;
   onAction: (modelId: string, action: ModelAction, voiceId?: string) => void;
 }
 
-function ModelCard({ model, job, recommended, engineOnline, busy, onAction }: Actions & {
-  model: LocalModelItem; job?: LocalInstallJob; recommended: boolean; engineOnline: boolean;
+function ModelCard({ model, job, recommended, hardware, busy, setupModelId, onAction }: Actions & {
+  model: LocalModelItem; job?: LocalInstallJob; recommended: boolean; hardware: HardwareProfile;
 }) {
   const [voiceId, setVoiceId] = useState(model.default_voice || model.voices?.[0]?.id);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const llm = model.kind === "llm";
   const bestValue = llm && model.recommended_default;
   const downloading = job && pending(job);
+  const engineOnline = model.engine === "ollama" ? hardware.ollama_running : hardware.sherpa_onnx_available;
+  const needsOllama = model.engine === "ollama" && !engineOnline && !model.installed;
+  const showSetup = needsOllama && model.id === setupModelId && !downloading;
   const failed = job?.status === "failed" ? job.error || job.message || "下载失败，请重试。" : model.error;
   const disabled = Boolean(busy) || !engineOnline;
   const primary = recommended ? "button button-primary" : "button button-secondary";
 
   function controls() {
-    if (busy === model.id) return <span role="status">处理中…</span>;
-    if (!model.installed) return <button type="button" className={primary} disabled={Boolean(busy) || (llm && !engineOnline)} onClick={() => onAction(model.id, "install")}>
-      <Download size={14} aria-hidden />{llm ? "一键下载安装" : "一键下载"}
+    if (busy === model.id) return <span role="status">{needsOllama ? "正在检测 Ollama…" : "处理中…"}</span>;
+    if (!model.installed) return <button type="button" className={primary} disabled={Boolean(busy)} onClick={() => onAction(model.id, "install")}>
+      <Download size={14} aria-hidden />{needsOllama ? (showSetup ? "检测并继续下载" : "检测并下载") : llm ? "一键下载安装" : "一键下载"}
     </button>;
     if (confirmDelete) return <>
       <span>删除本地模型文件？</span>
@@ -151,6 +172,12 @@ function ModelCard({ model, job, recommended, engineOnline, busy, onAction }: Ac
       </select>
     </label>}
     {!downloading && failed && <p className="local-ai-error" role="alert">{failed}</p>}
+    {showSetup && <p className="local-ai-hint" role="status">
+      {hardware.ollama_installed ? "Ollama 已安装但未启动。请在影伴后端主机上打开 Ollama 应用，或在终端运行 ollama serve。如需重装，"
+        : "Ollama 未安装。请在影伴后端主机上"}
+      <a href="https://ollama.com/download" target="_blank" rel="noreferrer">从官网下载 Ollama</a>
+      {hardware.ollama_installed ? "。" : "，安装并启动应用。"}启动后点击下方按钮继续下载。
+    </p>}
     {downloading ? <InstallProgress job={job} name={model.name} /> : <div className="local-ai-actions">{controls()}</div>}
   </article>;
 }
@@ -162,8 +189,7 @@ export function LocalAiCatalog({ status, ...actions }: Actions & { status: Local
   const recommended = selectRecommendedModel(llms);
   function card(model: LocalModelItem) {
     return <ModelCard key={model.id} model={model} job={getJobForModel(jobs, model.id)} {...actions}
-      recommended={model.id === recommended?.id}
-      engineOnline={model.engine === "ollama" ? hardware.ollama_running : hardware.sherpa_onnx_available} />;
+      recommended={model.id === recommended?.id} hardware={hardware} />;
   }
   return <>
     <HardwareStrip hardware={hardware} />
@@ -184,32 +210,56 @@ function describeIssue(issue: unknown) {
   return issue instanceof Error ? issue.message : "本地 AI 服务暂不可用，请重新检测硬件。";
 }
 
+export async function startModelDownload(
+  modelId: string, status: LocalAiStatusResponse, acceptDetection: (result: LocalAiStatusResponse) => boolean,
+) {
+  const model = status.models.find(item => item.id === modelId);
+  if (!model || model.installed) return;
+  if (model.engine === "ollama" && !status.hardware.ollama_running) {
+    const result = await api.detectLocalAi();
+    if (!acceptDetection(result) || !result.hardware.ollama_running) return;
+    const latest = result.models.find(item => item.id === modelId && item.engine === model.engine);
+    if (!latest || latest.installed || latest.status === "downloading" || result.jobs.some(job => job.model_id === modelId && pending(job))) return;
+  }
+  return api.installLocalModel(modelId);
+}
+
 export function LocalAiPanel({ serviceConnected = true, onActivated }: { serviceConnected?: boolean; onActivated?: () => void }) {
   const [status, setStatus] = useState<LocalAiStatusResponse>();
   // Keep progress separate from the job list so one update never restarts other timers.
   const [updates, setUpdates] = useState<Record<string, LocalInstallJob>>({});
   const [busy, setBusy] = useState<string>();
+  const [setupModelId, setSetupModelId] = useState<string>();
+  const inFlight = useRef(false);
   const [error, setError] = useState("");
   const [pollError, setPollError] = useState("");
+  const [diagnosticsBusy, setDiagnosticsBusy] = useState(false);
   const session = useRef(0);
   const request = useRef(0);
+
+  const applyStatus = useCallback((result: LocalAiStatusResponse) => {
+    setStatus(result);
+    setUpdates({});
+    setPollError("");
+    if (result.hardware.ollama_running) setSetupModelId(undefined);
+  }, []);
 
   const refresh = useCallback(async (detect = false) => {
     const current = ++request.current;
     try {
       const result = await (detect ? api.detectLocalAi() : api.getLocalAiStatus());
-      if (current !== request.current) return;
-      setStatus(result);
-      setUpdates({});
-      setPollError("");
+      if (current === request.current) applyStatus(result);
     } catch (issue) {
       if (current === request.current) setError(describeIssue(issue));
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     setStatus(undefined);
+    inFlight.current = false;
+    setSetupModelId(undefined);
     setBusy(undefined);
+    setDiagnosticsBusy(false);
     setError("");
     setPollError("");
     if (serviceConnected) void refresh();
@@ -226,15 +276,23 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
   }, [jobs, serviceConnected, refresh]);
 
   async function run(modelId: string, action: ModelAction | "detect", voiceId?: string) {
-    if (!serviceConnected || busy) return;
+    if (!serviceConnected || inFlight.current) return;
+    inFlight.current = true;
     const current = session.current;
     setBusy(modelId);
     setError("");
     try {
       if (action === "detect") return await refresh(true);
       if (action === "install") {
-        const job = await api.installLocalModel(modelId);
-        if (current !== session.current) return;
+        if (!status) return;
+        const job = await startModelDownload(modelId, status, result => {
+          if (current !== session.current) return false;
+          request.current++; // Ignore cached snapshots taken before this detection.
+          applyStatus(result);
+          if (!result.hardware.ollama_running) setSetupModelId(modelId);
+          return true;
+        });
+        if (!job || current !== session.current) return;
         request.current++; // Ignore snapshots taken before this installation started.
         setStatus(previous => previous && { ...previous, jobs: [job, ...previous.jobs.filter(item => item.model_id !== modelId)] });
         if (pending(job)) return;
@@ -250,7 +308,25 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
     } catch (issue) {
       if (current === session.current) setError(describeIssue(issue));
     } finally {
-      if (current === session.current) setBusy(undefined);
+      if (current === session.current) {
+        inFlight.current = false;
+        setBusy(undefined);
+      }
+    }
+  }
+
+  async function exportDiagnostics() {
+    if (!serviceConnected || diagnosticsBusy) return;
+    const current = session.current;
+    setDiagnosticsBusy(true);
+    setError("");
+    try {
+      const report = await api.getLocalAiDiagnostics();
+      if (current === session.current) downloadDiagnostics(report);
+    } catch (issue) {
+      if (current === session.current) setError(describeIssue(issue));
+    } finally {
+      if (current === session.current) setDiagnosticsBusy(false);
     }
   }
 
@@ -260,10 +336,14 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
       <button className="button button-secondary" type="button" disabled={!serviceConnected || Boolean(busy)} onClick={() => void run("detect", "detect")}>
         <RefreshCw size={14} aria-hidden />{busy === "detect" ? "检测中…" : "重新检测硬件"}
       </button>
+      <button className="button button-secondary" type="button" disabled={!serviceConnected || diagnosticsBusy} onClick={() => void exportDiagnostics()}
+        title="保存硬件、下载状态和最近 100 条脱敏事件到本机，不含聊天正文、画面或密钥">
+        <Download size={14} aria-hidden />{diagnosticsBusy ? "生成中…" : "下载诊断报告"}
+      </button>
     </div>
     {!serviceConnected ? <p role="note">影伴服务尚未连接。请先在「影伴服务与鉴权」中连接服务。</p> : <>
       {(error || pollError) && <p className="local-ai-error" role="alert">{error || pollError}</p>}
-      {status ? <LocalAiCatalog status={{ ...status, jobs: status.jobs.map(job => updates[job.job_id] ?? job) }} busy={busy} onAction={run} />
+      {status ? <LocalAiCatalog status={{ ...status, jobs: status.jobs.map(job => updates[job.job_id] ?? job) }} busy={busy} setupModelId={setupModelId} onAction={run} />
         : !error && <p role="status">正在读取硬件与本地模型…</p>}
     </>}
   </section>;

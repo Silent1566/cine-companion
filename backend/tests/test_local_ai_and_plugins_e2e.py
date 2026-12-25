@@ -40,6 +40,7 @@ def test_create_app_wires_local_ai_and_plugin_ecosystem_end_to_end(tmp_path: Pat
         assert health["capabilities"]["plugins_ready"] is True
 
         assert client.get("/api/v1/local-ai/status").status_code == 401
+        assert client.get("/api/v1/local-ai/diagnostics").status_code == 401
         assert client.get("/api/v1/plugins").status_code == 401
 
         local_status = client.get("/api/v1/local-ai/status", headers=headers)
@@ -81,3 +82,30 @@ def test_create_app_wires_local_ai_and_plugin_ecosystem_end_to_end(tmp_path: Pat
                     break
         assert len(llm.system_prompts) == 1
         assert "已启用插件提供的补充上下文" in llm.system_prompts[0]
+        response = client.get("/api/v1/local-ai/diagnostics", headers=headers)
+        assert response.status_code == 200
+        assert response.json()["recent_events"][-1]["event"] == "chat.done"
+        assert "星际穿越" not in response.text and "eco-turn-1" not in response.text
+
+
+def test_diagnostic_log_keeps_only_recent_safe_timing_fields() -> None:
+    from app.diagnostics import DiagnosticLog
+
+    log = DiagnosticLog()
+    for _ in range(100):
+        log.websocket("chat.status", {"stage": "thinking", "turn_id": "private-id"})
+    log.websocket("tool.call", {
+        "tool_name": "web_search", "status": "error", "duration_ms": 123,
+        "server_name": "private-server", "summary": "private-response", "arguments": {"q": "private-query"},
+    })
+    log.websocket("watch.vision", {
+        "status": "ready", "duration_ms": 567, "watch_session_id": "private-session",
+        "image_base64": "private-image", "visual_note": "private-text",
+    })
+    log.websocket("watch.vision", {"status": "private-failure"})
+    log.websocket("chat.delta", {"delta": "private-text"})
+    rows = log.snapshot()
+    assert len(rows) == 100 and "private" not in str(rows)
+    assert rows[-2].pop("at") and rows[-1].pop("at")
+    assert rows[-2] == {"event": "tool.call", "status": "error", "kind": "web", "duration_ms": 123}
+    assert rows[-1] == {"event": "watch.vision", "status": "ready", "duration_ms": 567}

@@ -152,6 +152,8 @@ async def _serve_session(
         envelope = WsEnvelope(type=event_type, id=str(uuid4()), ts=time(), payload=payload)
         async with send_lock:
             if connected:
+                if (log := getattr(state, "diagnostic_log", None)) is not None:
+                    log.websocket(event_type, payload)
                 await websocket.send_json(envelope.model_dump(mode="json"))
 
     async def send_error(code: str, message: str, retryable: bool = False) -> None:
@@ -236,7 +238,16 @@ async def _serve_session(
         assert watch_service is not None
         try:
             if isinstance(update, WatchKeyframeUpdate):
-                await watch_service.ingest_keyframe(update)
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                result = await watch_service.ingest_keyframe(update)
+                # Legacy services return only session data; never infer recognition from receipt.
+                status = result.get("vision_status")
+                if status in ("ready", "unavailable", "timeout", "failed", "empty", "duplicate"):
+                    await emit("watch.vision", {
+                        "watch_session_id": update.watch_session_id, "position_ms": update.position_ms,
+                        "status": status, "duration_ms": int((loop.time() - started) * 1000),
+                    })
             reactions = await watch_service.maybe_generate_proactive(
                 update.watch_session_id, persona_id=persona_id,
                 reason=event_type.removeprefix("watch."),

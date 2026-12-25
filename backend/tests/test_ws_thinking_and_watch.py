@@ -282,6 +282,34 @@ def test_watch_events_push_reactions_and_control_suggestions(tmp_path: Path) -> 
     assert service.reasons[-1][2] == 0.8
 
 
+@pytest.mark.parametrize("room", [False, True])
+def test_keyframe_reports_only_explicit_vision_status_before_reactions(tmp_path: Path, room: bool) -> None:
+    app = watch_app(tmp_path, room=room)
+    path = "watch/room/watch-1" if room else "session/persona-default"
+
+    async def ingest(update: WatchKeyframeUpdate) -> dict:
+        return {
+            "status": "active", "vision_status": status, "duration_ms": 9_999_999,
+            "visual_note": "private note", "image_base64": update.image_base64, "error": "private error",
+        }
+
+    app.state.watch_service.ingest_keyframe = ingest
+    with TestClient(app).websocket_connect(f"/ws/v1/{path}?token=tok") as ws:
+        for status in ("ready", "unavailable", "timeout", "failed", "empty", "duplicate", "unknown"):
+            send(ws, "watch.keyframe", watch_session_id="watch-1", position_ms=1500, image_base64="ZmFrZQ==")
+            events = through(ws, "watch.control_suggestion")
+            if status != "unknown":
+                event = events.pop(0)
+                assert event["type"] == "watch.vision"
+                payload = event["payload"]
+                duration = payload.pop("duration_ms")
+                assert type(duration) is int and 0 <= duration < 9_999_999
+                assert payload == {"watch_session_id": "watch-1", "position_ms": 1500, "status": status}
+            assert [event["type"] for event in events] == [
+                "danmaku.push", "avatar.command", "watch.control_suggestion",
+            ]
+
+
 def test_bad_watch_payloads_and_unknown_sessions_keep_connection(tmp_path: Path) -> None:
     app = watch_app(tmp_path)
     with TestClient(app).websocket_connect("/ws/v1/session/persona-default?token=tok") as ws:

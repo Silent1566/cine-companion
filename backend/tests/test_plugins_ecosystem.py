@@ -205,7 +205,9 @@ async def notice(payload, ctx):
     manager.reload()
     assert len(manager.list_tool_specs()) == 3
     for name in ("blocking", "slow", "broken"):
-        result = await manager.execute_tool(f"plugin__fixture__{name}", {}, timeout_seconds=0.02)
+        # Only the two slow handlers test the deadline. Thread scheduling is not a plugin failure.
+        timeout = 1.0 if name == "broken" else 0.02
+        result = await manager.execute_tool(f"plugin__fixture__{name}", {}, timeout_seconds=timeout)
         assert not result.ok and result.is_error and "private" not in result.text
         assert ("超时" in result.text) == (name != "broken")
     snippets = await manager.run_watch_hooks("before_chat_prompt", {"media_title": "Cinema"}, timeout_seconds=0.04)
