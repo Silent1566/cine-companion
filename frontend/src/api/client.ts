@@ -1,3 +1,4 @@
+import type { ModelAssociation } from "./modelAssociation";
 import type { ProactiveMode, WatchSession, WatchSessionCreatePayload, WatchSessionEndPayload, WatchSessionEndResponse, WatchStatus } from "./watchTypes";
 export type * from "./watchTypes";
 import type { InstalledPlugin, LocalAiDiagnostics, LocalAiStatusResponse, LocalInstallJob, PluginCatalogItem } from "./ecosystemTypes";
@@ -58,6 +59,9 @@ export interface MediaItem extends MediaRef {
   external_ratings?: Record<string, number | string | null>;
 }
 export interface ProviderConfig {
+  association?: ModelAssociation;
+  capabilities?: string[];
+  capability_source?: "known" | "unknown";
   slot: string; provider?: string | null; base_url?: string | null; model?: string | null;
   api_key_masked?: string; has_api_key?: boolean; options?: Record<string, unknown> | null;
 }
@@ -246,8 +250,8 @@ export const api = {
     request<WatchSession>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}`, { method: "PATCH", body: JSON.stringify(body) }),
   endWatchSession: (watchSessionId: string, body?: WatchSessionEndPayload) =>
     request<WatchSessionEndResponse>(`/api/v1/watch/sessions/${encodeURIComponent(watchSessionId)}/end`, { method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }) }),
-  getLocalAiStatus: (refresh = false) =>
-    request<LocalAiStatusResponse>(`/api/v1/local-ai/status${refresh ? "?refresh=true" : ""}`),
+  getLocalAiStatus: (refresh = false, signal?: AbortSignal) =>
+    request<LocalAiStatusResponse>(`/api/v1/local-ai/status${refresh ? "?refresh=true" : ""}`, { signal }),
   detectLocalAi: () =>
     request<LocalAiStatusResponse>("/api/v1/local-ai/detect", { method: "POST" }),
   getLocalAiDiagnostics: () =>

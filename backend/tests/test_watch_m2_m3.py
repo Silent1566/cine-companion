@@ -246,6 +246,187 @@ async def test_keyframes_use_explicit_vision_slot_dedupe_and_filter_future_notes
 
 
 @pytest.mark.asyncio
+async def test_imported_subtitle_wins_over_visual_ocr_and_keeps_scene_description(db: Database) -> None:
+    import json
+
+    from app.watch.models import WatchKeyframeUpdate, WatchStateUpdate
+
+    class StructuredVision(RecordingLLM):
+        async def complete(self, slot: str, messages: list[dict], json_mode: bool = False) -> str:
+            self.calls.append((slot, messages))
+            return json.dumps({"hard_subtitle": "臆造对白", "visual_description": "窗边有一盏灯"}, ensure_ascii=False)
+
+    llm = StructuredVision(vision=True)
+    service = make_service(db, llm_client=llm)
+    sid = make_session(service, subtitles_text="1\n00:00:09,000 --> 00:00:11,000\n导入字幕原文\n", subtitles_format="srt")["id"]
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=10_000, timeline_revision=4))
+    result = await service.ingest_keyframe(WatchKeyframeUpdate(watch_session_id=sid, position_ms=10_000, timeline_revision=4, image_base64="aW1hZ2U="))
+
+    assert result["subtitle_source"] == "imported"
+    assert result["subtitle_text"] == "导入字幕原文"
+    assert result["visual_description"] == "窗边有一盏灯"
+    assert "臆造对白" not in " ".join(service.build_watch_context(sid, position_ms=10_000).recent_visual_notes)
+    assert "已导入字幕" in llm.calls[0][1][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_late_vision_result_is_not_saved_after_timeline_revision_changes(db: Database) -> None:
+    import asyncio
+
+    from app.watch.models import WatchKeyframeUpdate, WatchStateUpdate
+
+    class DeferredVision(RecordingLLM):
+        def __init__(self) -> None:
+            super().__init__(vision=True)
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def complete(self, slot: str, messages: list[dict], json_mode: bool = False) -> str:
+            self.started.set()
+            await self.release.wait()
+            return '{"hard_subtitle":"晚到的字幕","visual_description":"晚到的画面"}'
+
+    llm = DeferredVision()
+    service = make_service(db, llm_client=llm)
+    sid = make_session(service)["id"]
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=10_000, timeline_revision=2))
+    pending = asyncio.create_task(service.ingest_keyframe(WatchKeyframeUpdate(
+        watch_session_id=sid, position_ms=10_000, timeline_revision=2, image_base64="aW1hZ2U=",
+    )))
+    await llm.started.wait()
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=5_000, timeline_revision=3))
+    llm.release.set()
+    result = await pending
+
+    assert result["vision_status"] == "stale"
+    assert service.build_watch_context(sid, position_ms=5_000).recent_visual_notes == []
+    assert "晚到的字幕" not in service.build_watch_context(sid, position_ms=5_000).prompt_block
+    assert not make_service(db).build_watch_context(sid, position_ms=10_000).recent_visual_notes
+
+
+async def test_hard_subtitle_is_a_single_observation_not_a_scene_or_import(db: Database) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.watch.models import WatchKeyframeUpdate, WatchStateUpdate, WatchSubtitleWindowUpdate
+
+    llm = RecordingLLM(vision=True)
+    llm.complete = AsyncMock(return_value='{"hard_subtitle":"快关门","visual_description":"窗外下雨"}')
+    service = make_service(db, llm_client=llm)
+    sid = make_session(service, client_type="web_capture")["id"]
+    point = dict(watch_session_id=sid, position_ms=10_000, timeline_revision=1)
+    service.update_state(WatchStateUpdate(**point))
+    frame = WatchKeyframeUpdate(**point, image_base64="aW1hZ2U=")
+    result = await service.ingest_keyframe(frame)
+    assert result["subtitle_source"] == "hard"
+    assert (await service.ingest_keyframe(frame))["duplicate"]
+    assert llm.complete.await_count == 1
+    assert "hard_subtitle" in llm.complete.await_args.args[1][0]["content"]
+    service.ingest_subtitle_window(WatchSubtitleWindowUpdate(**point, cues=[]))
+    context = service.build_watch_context(sid)
+    assert context.recent_subtitles == [SubtitleCue(start_ms=10_000, end_ms=10_000, text="快关门")]
+    assert "硬字幕" in context.prompt_block and "窗外下雨" in context.prompt_block
+    assert "快关门" not in "".join(context.recent_visual_notes)
+    assert "快关门" not in service.build_watch_context(sid, position_ms=9_999).prompt_block
+    assert "快关门" not in service.build_watch_context(sid, position_ms=130_001).prompt_block
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=10_000, timeline_revision=2))
+    assert "窗外下雨" not in service.build_watch_context(sid).prompt_block
+    assert service.build_watch_context(sid).recent_subtitles == []
+
+
+@pytest.mark.parametrize("raw", ['{"hard_subtitle":null,"visual_description":" "}', '{"hard_subtitle":[],"unknown":"private"}', '{"hard_subtitle":"broken'])
+async def test_invalid_vision_fields_never_become_dialogue_or_description(db: Database, raw: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.watch.models import WatchKeyframeUpdate
+
+    llm = RecordingLLM(vision=True)
+    llm.complete = AsyncMock(return_value=raw)
+    service = make_service(db, llm_client=llm)
+    sid = make_session(service, client_type="web_capture")["id"]
+    result = await service.ingest_keyframe(WatchKeyframeUpdate(watch_session_id=sid, position_ms=0, image_base64="ZmFrZQ=="))
+    assert result["vision_status"] == "empty" and result["subtitle_source"] == "none"
+    assert not result["subtitle_text"] and not result["visual_description"]
+    context = service.build_watch_context(sid)
+    assert context.recent_subtitles == [] and raw not in context.prompt_block
+
+
+async def test_stale_side_packets_do_not_move_the_clock_or_inflate_watch_time(db: Database) -> None:
+    from app.watch.models import WatchStateUpdate, WatchSubtitleWindowUpdate, WatchKeyframeUpdate
+
+    service = make_service(db)
+    sid = make_session(service, client_type="web_capture")["id"]
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=5000, timeline_revision=1))
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=6000, timeline_revision=1))
+    service.update_state(WatchStateUpdate(watch_session_id=sid, position_ms=26_000, timeline_revision=2))
+    stale = dict(watch_session_id=sid, position_ms=60_000, timeline_revision=1)
+    with pytest.raises(ValueError):
+        service.ingest_subtitle_window(WatchSubtitleWindowUpdate(**stale, cues=[]))
+    result = await service.ingest_keyframe(WatchKeyframeUpdate(**stale, image_base64="ZmFrZQ=="))
+    assert result["vision_status"] == "stale"
+    assert service.build_watch_context(sid).position_ms == service.get_session(sid)["max_position_ms"] == 26_000
+    assert service.get_session(sid)["duration_watched_ms"] == 1000
+
+
+async def test_vision_never_uses_implicit_chat_fallback(db: Database) -> None:
+    from types import SimpleNamespace
+
+    from app.watch.models import WatchKeyframeUpdate
+
+    llm = RecordingLLM()
+    llm.router = SimpleNamespace(is_configured=lambda slot: True, get_configured_slot=lambda slot: None)
+    service = make_service(db, llm_client=llm)
+    sid = make_session(service, client_type="web_capture")["id"]
+    result = await service.ingest_keyframe(WatchKeyframeUpdate(watch_session_id=sid, position_ms=0, image_base64="ZmFrZQ=="))
+    assert result["vision_status"] == "unavailable" and not llm.calls
+
+
+@pytest.mark.asyncio
+async def test_pc_stored_import_only_blocks_ocr_at_its_visible_endpoint(db: Database, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from app.watch.models import WatchKeyframeUpdate, WatchStateUpdate
+
+    read = AsyncMock(return_value="当前硬字幕")
+    monkeypatch.setattr("app.watch.vision.read_local_subtitle", read)
+    service = make_service(db)
+    sid = make_session(
+        service, client_type="webhtv_pc", subtitles_format="srt",
+        subtitles_text="1\n00:00:05,000 --> 00:00:06,200\n导入正文\n",
+    )["id"]
+    for position, source, expected, forbidden in [
+        (6_000, "hard", "当前硬字幕", "导入正文"),
+        (6_200, "imported", "导入正文", "当前硬字幕"),
+    ]:
+        point = dict(watch_session_id=sid, position_ms=position)
+        service.update_state(WatchStateUpdate(**point))
+        result = await service.ingest_keyframe(WatchKeyframeUpdate(
+            **point, image_base64="aW1hZ2U=", reason="user_ask",
+        ))
+        assert result["subtitle_source"] == source and result["subtitle_text"] == expected
+        prompt = service.build_watch_context(sid).prompt_block
+        assert expected in prompt and forbidden not in prompt
+    read.assert_awaited_once()
+
+
+def test_pc_empty_window_replaces_history_and_drops_unfinished_cues(db: Database) -> None:
+    from app.watch.models import WatchStateUpdate, WatchSubtitleWindowUpdate
+
+    service = make_service(db)
+    sid = make_session(service, client_type="webhtv_pc")["id"]
+    point = dict(watch_session_id=sid, position_ms=150_000)
+    service.update_state(WatchStateUpdate(**point))
+    service.ingest_subtitle_window(WatchSubtitleWindowUpdate(**point, cues=[
+        SubtitleCue(start_ms=100, end_ms=500, text="过旧"),
+        SubtitleCue(start_ms=149_000, end_ms=150_000, text="已结束"),
+        SubtitleCue(start_ms=149_900, end_ms=150_001, text="尚未结束"),
+        SubtitleCue(start_ms=149_950, end_ms=150_000, text="  "),
+    ]))
+    assert [cue.text for cue in service.build_watch_context(sid).recent_subtitles] == ["已结束"]
+    service.ingest_subtitle_window(WatchSubtitleWindowUpdate(**point, cues=[]))
+    assert not service.build_watch_context(sid).recent_subtitles
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status,reason", [
     ("unavailable", "未配置"), ("failed", "失败"), ("timeout", "超时"), ("empty", "空"),
 ])

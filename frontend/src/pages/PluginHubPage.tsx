@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import { BadgeCheck, Check, ChevronDown, Download, FileArchive, FolderOpen, RefreshCw, Settings2, ShieldCheck, Trash2, TriangleAlert, X } from "lucide-react";
-import { api, type InstalledPlugin, type PluginCatalogItem, type PluginSettingField } from "../api/client";
+import { api, type InstalledPlugin, type PluginSettingField } from "../api/client";
+import { applyReviewedPlugin, type PluginOffer } from "../api/plugins";
 import "./PluginHubPage.css";
 
 const contributionLabels: Record<string, string> = {
@@ -92,7 +93,13 @@ function PluginSettings({ plugin, busy, run }: Actions & { plugin: InstalledPlug
   );
 }
 
-export function PluginCard({ plugin, busy, run }: Actions & { plugin: InstalledPlugin | PluginCatalogItem }) {
+const trustNotice = "Python 插件拥有影伴后端的权限，没有沙箱。请先审查代码和依赖。";
+
+function confirmTrust(source: string) {
+  return window.confirm(`${source}\n\n${trustNotice}\n已审查并信任这个版本，继续操作？`);
+}
+
+export function PluginCard({ plugin, busy, run }: Actions & { plugin: InstalledPlugin | PluginOffer }) {
   const [confirming, setConfirming] = useState(false);
   const installed = "manifest" in plugin;
   const info = installed ? plugin.manifest : plugin;
@@ -146,8 +153,20 @@ export function PluginCard({ plugin, busy, run }: Actions & { plugin: InstalledP
               </button>
             )}
           </>
-        ) : plugin.installed ? (
+        ) : plugin.compatible === false ? (
+          <span className="plugin-warning">{plugin.compatibility_error || "此插件版本不兼容"}</span>
+        ) : plugin.installed && !plugin.update_available ? (
           <span className="plugin-installed"><Check size={16} />已安装</span>
+        ) : !plugin.official ? (
+          <button className="button button-primary" disabled={busy || !plugin.compatible || !plugin.digest}
+            onClick={() => {
+              const { digest, update_available } = plugin;
+              if (!digest || !confirmTrust(`${name} v${version}\ncommunity-plugins/${id}\nSHA-256: ${digest}`)) return;
+              void run(() => applyReviewedPlugin({ catalog_id: id, digest }, update_available ? id : undefined),
+                `已${update_available ? "升级" : "安装"}「${name}」`, true);
+            }}>
+            {plugin.update_available ? "审查并升级" : "审查并安装"}
+          </button>
         ) : (
           <button className="button button-primary" disabled={busy}
             onClick={() => run(() => api.installPlugin({ catalog_id: id, enable: true }), `已安装并启用「${name}」`)}>
@@ -171,11 +190,13 @@ export function PluginImport({ busy, run }: Actions) {
   const validZip = file && /\.zip$/i.test(file.name);
   return (
     <div className="plugin-import">
-      <p>插件会在影伴服务所在设备上运行，请只安装来源可信的插件。</p>
+      <p>{trustNotice}</p>
       <div className="plugin-grid">
         <form className="panel" onSubmit={e => {
           e.preventDefault();
-          if (file && validZip) void run(() => api.uploadPluginZip(file), "已导入 ZIP 插件", true);
+          if (file && validZip && confirmTrust(file.name)) {
+            void run(() => applyReviewedPlugin({ zip: file }), "已导入 ZIP 插件", true);
+          }
         }}>
           <label>
             <span><FileArchive size={17} />ZIP 插件包</span>
@@ -188,7 +209,9 @@ export function PluginImport({ busy, run }: Actions) {
         <form className="panel" onSubmit={e => {
           e.preventDefault();
           const local_dir = directory.trim();
-          if (local_dir) void run(() => api.installPlugin({ local_dir, enable: true }), "已安装并启用本地插件", true);
+          if (local_dir && confirmTrust(local_dir)) {
+            void run(() => applyReviewedPlugin({ local_dir }), "已安装并启用本地插件", true);
+          }
         }}>
           <label>
             <span><FolderOpen size={17} />本地目录</span>
@@ -212,7 +235,7 @@ function errorMessage(error: unknown): string {
 }
 
 function PluginCatalog({ plugins, ...actions }: Actions & { plugins?: InstalledPlugin[] }) {
-  const [catalog, setCatalog] = useState<PluginCatalogItem[]>();
+  const [catalog, setCatalog] = useState<PluginOffer[]>();
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
 

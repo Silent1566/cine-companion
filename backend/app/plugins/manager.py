@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import io
 import json
@@ -21,10 +22,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
 from typing import Any
+from urllib.parse import quote
 
 from app.db.database import Database
 from app.mcp.models import McpToolResult, McpToolSpec
-from app.plugins.models import InstalledPlugin, PluginManifest, PluginSourceType, parse_manifest
+from app.plugins.models import PLUGIN_ID_RE, InstalledPlugin, PluginManifest, PluginSourceType, parse_manifest
 
 _MAX_UNPACKED = 10 * 1024 * 1024
 MAX_UPLOAD_BYTES = _MAX_UNPACKED + 1024 * 1024  # allow for ZIP headers
@@ -52,7 +54,8 @@ def _read_manifest(root: Path) -> PluginManifest:
     except (TypeError, KeyError, RecursionError, json.JSONDecodeError, UnicodeError) as exc:
         raise ValueError("插件 manifest.json 格式不正确。") from exc
     _relative(manifest.id)
-    if _relative(manifest.entrypoint).suffix != ".py":
+    entry = _relative(manifest.entrypoint)
+    if entry.suffix != ".py" or any(p.casefold() == "__pycache__" for p in entry.parts):
         raise ValueError("插件入口必须是插件目录内的 Python 文件。")
     if len({f.key for f in manifest.settings_schema}) != len(manifest.settings_schema):
         raise ValueError("插件配置键不能重复。")
@@ -95,20 +98,56 @@ def _extract(data: bytes, stage: Path) -> Path:
     return stage
 
 
-def _copy_local(source: Path, target: Path) -> None:
-    if _linked(source) or not source.is_dir() or target.is_relative_to(source.resolve()):
+def _local_path(local_dir: str | Path) -> Path:
+    name = str(local_dir).strip().replace("\\", "/")
+    if not name or name.startswith("//") or "://" in name:
+        raise ValueError("仅支持本机插件目录。")
+    path = Path(name).expanduser()
+    if any(_linked(part) for part in (path, *path.parents)):
+        raise ValueError("插件目录不能包含链接。")
+    return path
+
+
+def _package_digest(source: Path, target: Path | None = None) -> str:
+    """Hash the reviewed files and, when installing, stage those same bytes. Never import the source."""
+    if _linked(source) or not source.is_dir() or (target and target.is_relative_to(source.resolve())):
         raise ValueError("请选择有效且独立的本地插件目录。")
-    target.mkdir()
-    for item in source.iterdir():
-        if _linked(item):
-            raise ValueError("插件不能包含符号链接。")
-        if item.is_dir():
-            if item.name != "__pycache__":
-                _copy_local(item, target / item.name)
-        elif item.is_file():
-            shutil.copyfile(item, target / item.name)
-        else:
-            raise ValueError("插件不能包含特殊文件。")
+    digest = hashlib.sha256()
+    remaining, count = _MAX_UNPACKED, 0
+
+    def visit(folder: Path) -> None:
+        nonlocal remaining, count
+        if target:
+            (target / folder.relative_to(source)).mkdir()
+        for item in sorted(folder.iterdir()):
+            count += 1
+            if count > 1024 or _linked(item):
+                raise ValueError("插件不能包含链接或超过 1024 个条目。")
+            if item.is_dir():
+                if item.name != "__pycache__":
+                    visit(item)
+                continue
+            if not item.is_file():
+                raise ValueError("插件不能包含特殊文件。")
+            with item.open("rb") as stream:
+                content = stream.read(remaining + 1)
+            remaining -= len(content)
+            if remaining < 0:
+                raise ValueError("插件目录不能超过 10 MB。")
+            relative = item.relative_to(source)
+            digest.update(relative.as_posix().encode() + b"\0" + hashlib.sha256(content).digest())
+            if target:
+                (target / relative).write_bytes(content)
+
+    visit(source)
+    return digest.hexdigest()
+
+
+def _version(value: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,9}){0,3}", value):
+        raise ValueError("升级版本号须为数字分段，例如 1.2.0。")
+    parts = value.split(".")
+    return tuple(map(int, parts)) + (0,) * (4 - len(parts))
 
 
 @dataclass(frozen=True)
@@ -126,9 +165,9 @@ class _Runtime:
             return await result if inspect.isawaitable(result) else result
 
 
-def _load(plugin: InstalledPlugin) -> _Runtime:
+def _load(plugin: InstalledPlugin, *, check_disabled: bool = False) -> _Runtime:
     plugin = replace(plugin, load_error="")
-    if not plugin.enabled:
+    if not plugin.enabled and not check_disabled:
         return _Runtime(plugin, {})
     manifest = plugin.manifest
     keys = [tool.handler or tool.name for tool in manifest.tools] + [hook.handler for hook in manifest.watch_hooks]
@@ -137,17 +176,26 @@ def _load(plugin: InstalledPlugin) -> _Runtime:
         path = root / _relative(manifest.entrypoint)
         if _linked(root) or not path.resolve().is_relative_to(root.resolve()):
             raise ValueError("Invalid entrypoint")
+        if plugin.reviewed_digest and _package_digest(root) != plugin.reviewed_digest:
+            return _Runtime(replace(plugin, load_error="安装文件已变化，请重新审查并安装。"), {})
         if not keys and not path.exists():  # Purely declarative packs need no Python.
             return _Runtime(plugin, {})
-        namespace = {"__name__": f"cine_plugin_{plugin.id}", "__file__": str(path)}
         # Compile the actual source on reload, even for same-second, same-size edits.
-        exec(compile(path.read_bytes(), str(path), "exec", dont_inherit=True), namespace)
+        code = compile(path.read_bytes(), str(path), "exec", dont_inherit=True)
+        if not plugin.enabled:  # Validate disabled upgrades without executing the candidate.
+            return _Runtime(plugin, {})
+        namespace = {"__name__": f"cine_plugin_{plugin.id}", "__file__": str(path)}
+        exec(code, namespace)
         handlers = {}
         for key in keys:
             module, _, name = key.rpartition(":")
             if module not in ("", path.stem, path.name) or not callable(namespace.get(name)):
                 raise ValueError("Invalid handler")
             handlers[key] = namespace[name]
+        # SDK v1 also permits badge-only declarations. Do not turn those into load failures.
+        for key in ("search_media", "synthesize_voice"):
+            if callable(namespace.get(key)):
+                handlers[key] = namespace[key]
         return _Runtime(plugin, handlers)
     except (Exception, SystemExit) as exc:
         error = f"插件入口或处理函数加载失败（{type(exc).__name__}）。"
@@ -174,6 +222,7 @@ class PluginManager:
     def __init__(self, db: Database, data_dir: Path, builtin_dir: Path | None = None) -> None:
         self.db = db
         self.root = Path(data_dir).resolve() / "plugins"
+        self.community_dir = self.root.parent / "community-plugins"
         self.builtin_dir = Path(builtin_dir).resolve() if builtin_dir else Path(__file__).resolve().parents[2] / "plugins"
         if _linked(self.root):
             raise ValueError("插件安装目录不能是符号链接。")
@@ -196,10 +245,12 @@ class PluginManager:
                 rows = conn.execute("SELECT * FROM installed_plugins ORDER BY rowid").fetchall()
             installed = {}
             for row in rows:
+                stored = json.loads(row["manifest_json"])
                 plugin = InstalledPlugin(
                     id=row["id"], name=row["name"], version=row["version"], source_type=row["source_type"],
                     source_ref=row["source_ref"], install_dir=row["install_dir"], enabled=bool(row["enabled"]),
-                    settings=json.loads(row["settings_json"]), manifest=parse_manifest(json.loads(row["manifest_json"])),
+                    settings=json.loads(row["settings_json"]), manifest=parse_manifest(stored),
+                    reviewed_digest=stored.get("_reviewed_digest", ""),
                     installed_at=row["installed_at"], updated_at=row["updated_at"],
                 )
                 installed[plugin.id] = _load(plugin)
@@ -218,18 +269,49 @@ class PluginManager:
                 "permissions": list(manifest.permissions), "contribution_kinds": manifest.contribution_kinds(),
                 "installed": runtime is not None, "enabled": bool(runtime and runtime.plugin.enabled), "official": True,
             })
+        if _linked(self.community_dir) or not self.community_dir.is_dir():
+            return items
+        # Community offers never join the built-in allowlist, including on reload.
+        for folder in sorted(self.community_dir.iterdir()):
+            pid = folder.name
+            if not PLUGIN_ID_RE.fullmatch(pid) or pid in self._catalog or _linked(folder) or not folder.is_dir():
+                continue
+            runtime = self._installed.get(pid)
+            item = {"id": pid, "name": pid, "official": False, "compatible": False, "version": "—",
+                    "description": "", "tags": [], "author": "", "icon": "puzzle",
+                    "permissions": [], "contribution_kinds": [], "installed": runtime is not None,
+                    "enabled": bool(runtime and runtime.plugin.enabled), "update_available": False}
+            try:
+                manifest = _read_manifest(folder)
+                if manifest.id != pid:
+                    raise ValueError("目录名和插件 ID 不一致。")
+                version = _version(manifest.version)
+                update = bool(runtime and runtime.plugin.source_type == "catalog"
+                              and version > _version(runtime.plugin.version))
+                item.update(name=manifest.name, version=manifest.version, description=manifest.description,
+                            author=manifest.author, icon=manifest.icon, tags=list(manifest.tags),
+                            permissions=list(manifest.permissions), contribution_kinds=manifest.contribution_kinds(),
+                            compatible=True, digest=_package_digest(folder), update_available=update)
+            except (ValueError, OSError, RecursionError):
+                item["compatibility_error"] = "插件包无效或版本不兼容，请检查目录名、SDK v1 和版本号。"
+            items.append(item)
         return items
 
     def _save(self, runtime: _Runtime, *, sync_personas: bool = True) -> InstalledPlugin:
         plugin = runtime.plugin
+        stored = plugin.manifest.to_dict()
+        if plugin.reviewed_digest:
+            stored["_reviewed_digest"] = plugin.reviewed_digest
         with closing(self.db.connect()) as conn, conn:
             timestamps = conn.execute(
                 """INSERT INTO installed_plugins (id, name, version, source_type, source_ref, install_dir,
                        enabled, settings_json, manifest_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled, settings_json=excluded.settings_json,
+                       name=excluded.name, version=excluded.version, manifest_json=excluded.manifest_json,
+                       source_ref=excluded.source_ref,
                        updated_at=CURRENT_TIMESTAMP RETURNING installed_at, updated_at""",
                 (plugin.id, plugin.name, plugin.version, plugin.source_type, plugin.source_ref, plugin.install_dir,
-                 plugin.enabled, json.dumps(plugin.settings, allow_nan=False), json.dumps(plugin.manifest.to_dict())),
+                 plugin.enabled, json.dumps(plugin.settings, allow_nan=False), json.dumps(stored)),
             ).fetchone()
             if sync_personas and plugin.enabled and not plugin.load_error:
                 _sync_personas(conn, plugin.manifest)
@@ -251,7 +333,8 @@ class PluginManager:
                 replace(f, default="") if f.type == "secret" else f for f in manifest.settings_schema
             ))
             plugin = InstalledPlugin(manifest.id, manifest.name, manifest.version, source_type, source_ref,
-                                     str(target), enable, settings, manifest)
+                                     str(target), enable, settings, manifest,
+                                     reviewed_digest=_package_digest(folder) if managed else "")
             if managed:
                 if target.exists() or _linked(target) or _linked(self.root):
                     raise ValueError("插件安装目录已被占用。")
@@ -268,12 +351,70 @@ class PluginManager:
         return self._install(manifest, folder, "builtin", catalog_id, enable)
 
     def install_from_dir(self, local_dir: str | Path, enable: bool = True) -> InstalledPlugin:
-        source = Path(local_dir).expanduser()
+        source = _local_path(local_dir)
         _read_manifest(source)
         with TemporaryDirectory(dir=self.root) as tmp:
             folder = Path(tmp) / "payload"
-            _copy_local(source, folder)
+            _package_digest(source, folder)
             return self._install(_read_manifest(folder), folder, "local_dir", str(source.resolve()), enable)
+
+    def apply_community(self, plugin_id: str, digest: str, enable: bool = True,
+                        update: bool = False) -> InstalledPlugin:
+        if not PLUGIN_ID_RE.fullmatch(plugin_id) or plugin_id in self._catalog or not digest:
+            raise ValueError("请先审查社区目录中的插件版本。")
+        source = _local_path(self.community_dir / plugin_id)
+        with TemporaryDirectory(dir=self.root) as tmp:
+            folder = Path(tmp) / "payload"
+            if _package_digest(source, folder) != digest:
+                raise ValueError("插件包已变化，请重新审查。")
+            manifest = _read_manifest(folder)
+            if manifest.id != plugin_id:
+                raise ValueError("插件 ID 不一致。")
+            _version(manifest.version)
+            if update:
+                return self._upgrade(plugin_id, manifest, folder, "catalog", plugin_id)
+            return self._install(manifest, folder, "catalog", plugin_id, enable)
+
+    def update_from_dir(self, plugin_id: str, local_dir: str | Path) -> InstalledPlugin:
+        source = _local_path(local_dir)
+        with TemporaryDirectory(dir=self.root) as tmp:
+            folder = Path(tmp) / "payload"
+            _package_digest(source, folder)
+            return self._upgrade(plugin_id, _read_manifest(folder), folder, "local_dir", str(source.resolve()))
+
+    def _upgrade(self, plugin_id: str, manifest: PluginManifest, folder: Path,
+                 source_type: PluginSourceType, source_ref: str) -> InstalledPlugin:
+        with self._lock:
+            current = self._installed[plugin_id].plugin
+            if current.id != manifest.id or current.source_type != source_type:
+                raise ValueError("升级来源或插件 ID 不一致。")
+            if _version(manifest.version) <= _version(current.version):
+                raise ValueError("只能升级到更高版本。")
+            target = self.root / _relative(plugin_id)
+            if _linked(self.root) or _linked(target) or target != Path(current.install_dir):
+                raise ValueError("插件安装路径不一致。")
+            fields = {f.key: f.type for f in current.manifest.settings_schema}
+            settings = {f.key: current.settings.get(f.key, f.default) if fields.get(f.key) == f.type else f.default
+                        for f in manifest.settings_schema}
+            manifest = replace(manifest, settings_schema=tuple(
+                replace(f, default="") if f.type == "secret" else f for f in manifest.settings_schema
+            ))
+            candidate = replace(current, name=manifest.name, version=manifest.version, source_ref=source_ref,
+                                manifest=manifest, settings=settings, reviewed_digest=_package_digest(folder))
+            # Same-volume rename; publish only once the import and the DB transaction both succeed.
+            backup = folder.parent / "previous"
+            target.rename(backup)
+            try:
+                folder.rename(target)
+                runtime = _load(candidate, check_disabled=True)
+                if runtime.plugin.load_error:
+                    raise ValueError(runtime.plugin.load_error)
+                return self._save(runtime)
+            except BaseException:
+                if target.exists():
+                    target.rename(folder)
+                backup.rename(target)
+                raise
 
     def install_from_zip(self, zip_bytes: bytes, filename: str = "plugin.zip", enable: bool = True) -> InstalledPlugin:
         with TemporaryDirectory(dir=self.root) as tmp:
@@ -307,7 +448,7 @@ class PluginManager:
         with self._lock:
             plugin = self._installed[plugin_id].plugin
             target = self.root / _relative(plugin.id)
-            managed = plugin.source_type in ("local_dir", "zip_upload")
+            managed = plugin.source_type in ("local_dir", "zip_upload", "catalog")
             with closing(self.db.connect()) as conn, conn:
                 conn.execute("DELETE FROM installed_plugins WHERE id=?", (plugin_id,))
                 if managed and target.exists():
@@ -316,6 +457,61 @@ class PluginManager:
                     shutil.rmtree(target)
             self._installed = {pid: rt for pid, rt in self._installed.items() if pid != plugin_id}
             return True
+
+    async def search(self, query: str, media_type: str | None = None) -> list[dict]:
+        """MediaSearchAdapter for live, declared SDK v1 sources. Never pass unchecked fields to SQLite."""
+        async def fetch(runtime: _Runtime, source: str) -> list[dict]:
+            payload = {"query": query, "media_type": media_type, "source": source}
+            try:
+                rows = await runtime.invoke("search_media", payload, 8.0)
+                if not isinstance(rows, list) or self._installed.get(runtime.plugin.id) is not runtime:
+                    return []
+                results = []
+                for row in rows[:100]:
+                    if not isinstance(row, dict):
+                        continue
+                    kind, title, key = row.get("media_type"), row.get("title"), row.get("id")
+                    if kind not in ("tv", "movie") or (media_type and kind != media_type):
+                        continue
+                    if not isinstance(title, str) or not title.strip() or type(key) not in (str, int) or not str(key):
+                        continue
+                    year = row.get("year")
+                    results.append({
+                        "media_key": f"plugin:{runtime.plugin.id}:{quote(source, safe='')}:{kind}:{quote(str(key), safe='')}",
+                        "media_type": kind, "title": title.strip(),
+                        "year": year if type(year) is int and 0 < year < 10000 else None,
+                    })
+                return results
+            except (Exception, SystemExit):
+                return []
+
+        batches = await asyncio.gather(*(
+            fetch(rt, source) for rt in self._installed.values()
+            if "search_media" in rt.handlers and "media_search" in rt.plugin.manifest.permissions
+            for source in rt.plugin.manifest.media_sources
+        ), return_exceptions=True)
+        return [row for batch in batches if isinstance(batch, list) for row in batch]
+
+    async def synthesize_voice(self, selector: str, text: str) -> tuple[bytes, str] | None:
+        """Resolve plugin:<id>:<provider>[:voice] per sentence, including after a disable/reload."""
+        prefix, _, key = selector.partition(":")
+        pid, _, rest = key.partition(":")
+        provider, _, voice = rest.partition(":")
+        runtime = self._installed.get(pid)
+        if prefix != "plugin" or not runtime or "synthesize_voice" not in runtime.handlers:
+            return None
+        manifest = runtime.plugin.manifest
+        if provider not in manifest.voice_providers or "voice_synthesis" not in manifest.permissions:
+            return None
+        try:
+            payload = {"provider": provider, "text": text, "voice": voice}
+            audio, fmt = await runtime.invoke("synthesize_voice", payload, 16.0)
+            if (self._installed.get(pid) is runtime and isinstance(audio, bytes) and audio
+                    and fmt in ("mp3", "wav", "ogg", "flac")):
+                return audio, fmt
+        except (Exception, SystemExit):
+            pass
+        return None
 
     def _tools(self) -> Iterator[tuple[_Runtime, McpToolSpec, str]]:
         for runtime in self._installed.values():

@@ -1,9 +1,11 @@
 import asyncio
 import json
+import logging
 from contextlib import closing
 from pathlib import Path
 from threading import Event
 from typing import Any
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -310,6 +312,420 @@ def test_keyframe_reports_only_explicit_vision_status_before_reactions(tmp_path:
             ]
 
 
+def test_pc_question_can_use_local_subtitle_without_routing_image_to_chat(tmp_path: Path, monkeypatch) -> None:
+    class ChatOnly(WatchLLM):
+        configured_slots = {"chat"}
+
+    reads = []
+
+    async def offline(image: str) -> str:
+        reads.append(image)
+        return "庭前柳树绿油油"
+
+    monkeypatch.setattr("app.watch.vision.read_local_subtitle", offline, raising=False)
+    llm = ChatOnly()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    sid = app.state.watch_service.create_session(
+        "persona-default", "webhtv_pc", {"title": "练习"}, proactive_mode="quiet",
+    )["id"]
+    point = {"watch_session_id": sid, "position_ms": 42_000}
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        send(ws, "watch.state", **point)
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "watch.keyframe", "pc-42-1", **point, reason="user_ask", image_base64="ZmFrZQ==")
+        send(ws, "chat.send", "turn-1", text="这是什么诗？", use_tools=False)
+        events = through(ws, "chat.done")
+        assert reads == ["ZmFrZQ=="]
+        prompt = llm.prompts[0][0]["content"]
+        assert "硬字幕识别，可能有误：庭前柳树绿油油" in prompt
+        assert "image_url" not in str(llm.prompts) and "ZmFrZQ==" not in str(llm.prompts)
+        result = next(e["payload"] for e in events if e["type"] == "watch.vision")
+        assert result["frame_id"] == "pc-42-1" and result["status"] == "unavailable"
+        assert result["local_ocr"] and result["subtitle_source"] == "hard" and not result["has_description"]
+        assert "庭前" not in str(result) and "ZmFrZQ==" not in str(result)
+        send(ws, "watch.state", **point)
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "watch.keyframe", "pc-42-2", **point, reason="change", image_base64="ZmFrZQ==")
+        feedback = through(ws, "watch.vision")[-1]["payload"]
+        assert reads == ["ZmFrZQ=="] and feedback["subtitle_source"] == "none"
+        assert feedback["frame_id"] == "pc-42-2" and not feedback.get("local_ocr")
+        send(ws, "chat.send", "turn-2", text="现在呢？", use_tools=False)
+        through(ws, "chat.done")
+        assert "庭前柳树" not in llm.prompts[-1][0]["content"]
+
+
+@pytest.mark.parametrize(("failure", "code"), [
+    ("stale", "invalid_watch_payload"),
+    ("malformed", "invalid_payload"),
+    ("storage", "watch_failed"),
+])
+def test_pc_rejected_state_blocks_old_frame_until_resync(tmp_path: Path, monkeypatch, failure, code) -> None:
+    from unittest.mock import AsyncMock
+
+    class ChatOnly(WatchLLM):
+        configured_slots = {"chat"}
+
+    monkeypatch.setattr("app.watch.vision.read_local_subtitle", AsyncMock(return_value="旧画面硬字幕"))
+    llm = ChatOnly()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "夜航"}, proactive_mode="quiet")["id"]
+    point = dict(watch_session_id=sid, position_ms=42_000, timeline_revision=1)
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        send(ws, "watch.state", **point)
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "watch.keyframe", **point, reason="user_ask", image_base64="ZmFrZQ==")
+        send(ws, "chat.send", "first", text="看到了什么？", use_tools=False)
+        through(ws, "chat.done")
+        assert "旧画面硬字幕" in llm.prompts[-1][0]["content"]
+        # A successful heartbeat before the rejected state must not authorize chat.
+        send(ws, "watch.state", **point)
+        send(ws, "watch.keyframe", "heartbeat", **point, reason="user_ask", image_base64="ZmFrZQ==")
+        assert through(ws, "watch.vision")[-1]["payload"]["local_ocr"]
+
+        with monkeypatch.context() as patch:
+            bad = point.copy()
+            if failure == "storage":
+                def fail(update):
+                    raise RuntimeError("private failure")
+
+                patch.setattr(service, "update_state", fail)
+            elif failure == "stale":
+                bad["timeline_revision"] = 0
+            else:
+                bad["position_ms"] = -1
+            send(ws, "watch.state", **bad)
+            error = through(ws, "error")[-1]["payload"]
+            assert error["code"] == code and "turn_id" not in error
+
+        # Even a valid window at the old position cannot repair a failed state.
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "chat.send", "blocked", text="现在呢？", use_tools=False)
+        for _ in range(60):
+            event = ws.receive_json()
+            if event["type"] in {"error", "chat.done"}:
+                break
+        assert len(llm.prompts) == 1
+        assert event["type"] == "error" and event["payload"]["code"] == "watch_state_required"
+        assert event["payload"]["turn_id"] == "blocked" and event["payload"]["retryable"] is True
+
+        send(ws, "watch.state", **point)
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "chat.send", "recovered", text="重试", use_tools=False)
+        assert through(ws, "chat.done")[-1]["payload"]["turn_id"] == "recovered"
+        assert len(llm.prompts) == 2 and "旧画面硬字幕" not in llm.prompts[-1][0]["content"]
+        send(ws, "chat.send", "again", text="没有新状态", use_tools=False)
+        error = through(ws, "error")[-1]["payload"]
+        assert error["code"] == "watch_state_required" and error["turn_id"] == "again"
+
+
+def test_pc_viewer_snapshot_dropped_on_malformed_state_and_disconnect(tmp_path: Path) -> None:
+    llm = WatchLLM()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    media = {"title": "雨声", "media_key": "webhtv:abc", "media_type": "tv", "episode": 3, "episode_label": "E03 雨夜"}
+    sid = service.create_session("persona-default", "webhtv_pc", media, proactive_mode="quiet")["id"]
+    point = dict(watch_session_id=sid, position_ms=16000, media_ref=media)
+    hints = {"media_key": media["media_key"], "items": [{"at_ms": 16000, "text": "注意台灯"}]}
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        for i in (1, 2):
+            send(ws, "watch.state", **point, matched_danmaku=hints)
+            send(ws, "chat.send", f"ask-{i}", text="刚才怎么样", use_tools=False)
+            through(ws, "chat.done")
+            assert "注意台灯" in str(llm.prompts[-1])
+            assert service.build_watch_context(sid).matched_danmaku
+            if i == 1:
+                send(ws, "watch.state", **point, matched_danmaku={**hints, "bad": True})
+                assert through(ws, "error")[-1]["payload"]["code"] == "invalid_payload"
+                assert not service.build_watch_context(sid).matched_danmaku
+                send(ws, "chat.send", "stale", text="这集呢", use_tools=False)
+                assert through(ws, "error")[-1]["payload"]["code"] == "watch_state_required"
+    assert not service.build_watch_context(sid).matched_danmaku
+
+
+def test_buddy_local_strip_is_previous_evidence_only(tmp_path: Path, monkeypatch) -> None:
+    llm = WatchLLM()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "暮雪", "media_key": "ep1"}, proactive_mode="quiet")["id"]
+    recorded = Event()
+    original = service.remember_ocr
+
+    async def local(width, height, pixels):
+        assert (width, height, len(pixels)) == (320, 64, 320 * 64)
+        return "诗是青禾送的"
+
+    def capture(*args):
+        original(*args)
+        recorded.set()
+
+    monkeypatch.setattr("app.api.ws_session.read_local_strip", local)
+    monkeypatch.setattr(service, "remember_ocr", capture)
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        point = {"watch_session_id": sid, "position_ms": 5000}
+        send(ws, "watch.state", **point, spoiler_guard=False)
+        send(ws, "watch.subtitle_sample", **point, width=320, height=64, gray8="AAAA" * 6826 + "AAA=")
+        assert recorded.wait(2)
+        assert "青禾" not in service.build_watch_context(sid).prompt_block
+        send(ws, "watch.state", **{**point, "position_ms": 8000}, spoiler_guard=False, user_turn=True)
+        send(ws, "chat.send", "second", text="谁送的诗？", intent="plot")
+        through(ws, "chat.done")
+        assert "诗是青禾送的" in str(llm.prompts[-1])
+        assert "AAAA" not in str(llm.prompts)
+
+
+def test_buddy_viewer_echo_does_not_become_dialogue(tmp_path: Path) -> None:
+    class Echo(WatchLLM):
+        async def stream(self, slot, messages):
+            self.prompts.append(messages)
+            yield "镜头里有伞。评论写了测试暗"
+            yield "号朱砂。"
+
+    llm = Echo()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "渡口", "media_key": "ep"}, proactive_mode="quiet")["id"]
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        point = {"watch_session_id": sid, "position_ms": 5000, "user_turn": True, "spoiler_guard": False}
+        send(ws, "watch.state", **point, matched_danmaku={"media_key": "ep", "items": [{"text":"测试暗号朱砂", "at_ms": 4200}]})
+        send(ws, "chat.send", "first", text="有伞吗？")
+        output = through(ws, "chat.done")
+        assert "测试暗号朱砂" in str(llm.prompts[-1])
+        assert "测试暗号朱砂" not in output[-1]["payload"]["full_text"]
+        assert "测试暗号朱砂" not in "".join(e["payload"]["delta"] for e in output if e["type"] == "chat.delta")
+        send(ws, "watch.state", **point)
+        send(ws, "chat.send", "second", text="什么颜色？", reply_to="first")
+        through(ws, "chat.done")
+        assert "测试暗号朱砂" not in str(llm.prompts[-1])
+
+
+def test_buddy_thread_prompt_and_policy_boundary(tmp_path: Path) -> None:
+    llm = WatchLLM()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    media = {"media_key": "show:4", "title": "海风", "media_type": "tv", "episode": 4, "tmdb_id": 77}
+    sid = service.create_session("persona-default", "webhtv_pc", media, proactive_mode="quiet")["id"]
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        def state(at, guard=False, cues=()):
+            point = {"watch_session_id": sid, "position_ms": at}
+            send(ws, "watch.state", **point, spoiler_guard=guard, user_turn=True)
+            send(ws, "watch.subtitle_window", **point, cues=list(cues))
+
+        def ask(key, text, **kw):
+            send(ws, "chat.send", key, text=text, use_tools=False, **kw)
+            through(ws, "chat.done")
+            return "\n".join(m["content"] for m in llm.prompts[-1])
+
+        state(1000)
+        first = ask("first", "谁送的诗？", intent="plot")
+        assert "按提问范围" in first and "禁止透露" not in first
+        state(6000, cues=[{"start_ms": 2000, "end_ms": 5000, "text": "青禾送的诗"},
+                          {"start_ms": 7000, "end_ms": 8000, "text": "未来原文"}])
+        state(9000, cues=[{"start_ms": 8100, "end_ms": 8500, "text": "明天的天气"}])
+        follow = ask("retry", "现在知道了吗？", intent="follow")
+        assert "青禾送的诗" in follow and "谁送的诗" in follow and "历史" in follow
+        assert "未来原文" not in follow
+        state(9200)
+        quote = ask("quote", "为什么？", reply_to="first")
+        assert "引用" in quote and "独立评论" in quote
+        state(9300)
+        final = ask("last", "结局和蓝莓暗号呢？", episode_overview="银杏树下相会")
+        assert "银杏树下相会" in final and "严格防剧透" not in final
+        state(9400, guard=True)
+        guarded = ask("guard", "后来呢？", reply_to="last", episode_overview="未来透底")
+        assert "严格防剧透" in guarded and "蓝莓暗号" not in guarded and "未来透底" not in guarded
+        assert "独立评论" not in guarded
+        state(9600, guard=False)
+        state(500, guard=False)
+        assert "青禾" not in ask("rewound", "谁送的诗？")
+
+
+def test_buddy_guard_preserves_quiet_interval_not_quotes(tmp_path: Path, monkeypatch) -> None:
+    from app.watch.buddy import BuddyThread
+
+    class Friend(WatchLLM):
+        configured_slots = {"chat"}
+        calls = []
+
+        async def complete(self, slot, messages, **kwargs):
+            if slot != "chat":
+                return await super().complete(slot, messages, **kwargs)
+            self.calls.append(messages)
+            return "这条围巾又出现了！" if len(self.calls) == 1 else "他还在等那班车！"
+
+    now = [100.0]
+    monkeypatch.setattr("app.watch.buddy.monotonic", lambda: now[0])
+    done = Event()
+    react = BuddyThread.react
+
+    async def observed(self, *args):
+        try:
+            return await react(self, *args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(BuddyThread, "react", observed)
+    llm = Friend()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    sid = app.state.watch_service.create_session(
+        "persona-default", "webhtv_pc", {"title": "渡口", "media_key": "ep"},
+    )["id"]
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        def sync(at, end, guard):
+            done.clear()
+            point = {"watch_session_id": sid, "position_ms": at}
+            send(ws, "watch.state", **point, spoiler_guard=guard)
+            send(ws, "watch.subtitle_window", **point, cues=[
+                {"start_ms": end - 500, "end_ms": end, "text": "我的围巾" if end == 4000 else "末班车到了"},
+            ])
+            assert done.wait(2)
+
+        sync(5000, 4000, False)
+        initial = through(ws, "danmaku.push")[-1]["payload"]
+        sync(5000, 4000, True)
+        assert len(llm.calls) == 1
+        sync(7000, 6500, True)
+        assert len(llm.calls) == 1
+        now[0] += 50
+        sync(7500, 4000, True)
+        assert len(llm.calls) == 1
+        sync(8000, 7800, True)
+        assert len(llm.calls) == 2
+        assert "末班车" in str(llm.calls[-1])
+        through(ws, "danmaku.push")
+        send(ws, "watch.state", watch_session_id=sid, position_ms=8200, spoiler_guard=True, user_turn=True)
+        send(ws, "chat.send", "quote", text="怎么说？", reply_to=initial["message_id"])
+        through(ws, "chat.done")
+        assert initial["text"] not in str(llm.prompts[-1])
+
+
+def test_buddy_private_reply_and_typing(tmp_path: Path) -> None:
+    class Friend(WatchLLM):
+        configured_slots = {"chat"}
+        calls = []
+
+        async def stream(self, slot, messages):
+            self.prompts.append(messages)
+            yield "还不确定是谁送的。"
+
+        async def complete(self, slot, messages, **kwargs):
+            if slot != "chat":
+                return await super().complete(slot, messages)
+            self.calls.append(messages)
+            return "刚才那首诗，是青禾送的！"
+
+    llm = Friend()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "海风", "media_key": "ep"})["id"]
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        def sync(at, **opts):
+            send(ws, "watch.state", watch_session_id=sid, position_ms=at, spoiler_guard=False, **opts)
+            send(ws, "watch.subtitle_window", watch_session_id=sid, position_ms=at,
+                 cues=[] if at < 5000 else [{"start_ms": 4500, "end_ms": 5000, "text": "青禾送的诗"}])
+
+        sync(1000, user_turn=True)
+        send(ws, "chat.send", "original", text="谁送的诗？", intent="plot", use_tools=False)
+        through(ws, "chat.done")
+        send(ws, "watch.typing", watch_session_id=sid, typing=True)
+        sync(6000, typing=True)
+        send(ws, "bad.type")
+        assert through(ws, "error")[-1]["payload"]["code"] == "unknown_message_type"
+        assert not llm.calls
+        send(ws, "watch.typing", watch_session_id=sid, typing=False)
+        sync(7000)
+        event = through(ws, "danmaku.push")[-1]["payload"]
+        assert event["message_id"] and "青禾" in event["text"]
+        material = str(llm.calls[0])
+        assert "谁送的诗" in material and "青禾送的诗" in material and "禁止透露" in material
+        sync(8000, user_turn=True)
+        send(ws, "chat.send", "respond", text="为什么？", reply_to=event["message_id"], use_tools=False)
+        through(ws, "chat.done")
+        assert event["text"] in str(llm.prompts[-1])
+
+
+def test_pc_turn_uses_just_this_window_and_optional_frame(tmp_path: Path) -> None:
+    class VisionLLM(WatchLLM):
+        configured_slots = {"vision"}
+
+        async def complete(self, slot: str, messages: list[dict], json_mode: bool = False) -> str:
+            if slot == "vision":
+                # Yield so chat can race the in-flight frame on the very same socket.
+                await asyncio.sleep(0)
+                return '{"hard_subtitle":"窗外见","visual_description":"白色台灯"}'
+            return await super().complete(slot, messages, json_mode)
+
+    llm = VisionLLM()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "夜航"}, proactive_mode="quiet")["id"]
+    point = {"watch_session_id": sid, "position_ms": 42_000}
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        send(ws, "watch.state", **point)
+        send(ws, "watch.subtitle_window", **point, cues=[{"start_ms": 40_000, "end_ms": 41_000, "text": "钥匙呢"}])
+        send(ws, "watch.keyframe", **point, reason="user_ask", image_base64="ZmFrZQ==")
+        send(ws, "chat.send", "first", text="这一幕呢", use_tools=False)
+        events = through(ws, "chat.done")
+        first = llm.prompts[0][0]["content"]
+        assert all(word in first for word in ("钥匙呢", "窗外见", "白色台灯"))
+        feedback = next(e["payload"] for e in events if e["type"] == "watch.vision")
+        assert feedback["subtitle_source"] == "hard" and feedback["has_description"] is True
+        assert feedback["frame_id"] == "event" and not feedback.get("local_ocr")
+        assert "白色台灯" not in str(feedback) and "窗外见" not in str(feedback)
+        # The same paused position is not permission to reuse the last turn.
+        send(ws, "watch.state", **point)
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "chat.send", "second", text="现在呢", use_tools=False)
+        through(ws, "chat.done")
+        second = llm.prompts[-1][0]["content"]
+        assert all(word not in second for word in ("钥匙呢", "窗外见", "白色台灯"))
+
+
+def test_capture_vision_feedback_echoes_revision_but_not_provider_text(tmp_path: Path) -> None:
+    app = watch_app(tmp_path)
+    service = app.state.watch_service
+
+    async def ingest(update: WatchKeyframeUpdate) -> dict:
+        return {"vision_status": "ready", "subtitle_source": "hard", "subtitle_text": "private", "visual_description": ""}
+
+    service.ingest_keyframe = ingest
+    point = dict(watch_session_id="watch-1", position_ms=7000, timeline_revision=3)
+    with TestClient(app).websocket_connect("/ws/v1/watch/room/watch-1?token=tok") as ws:
+        send(ws, "watch.state", **point)
+        send(ws, "watch.keyframe", **point, image_base64="ZmFrZQ==")
+        feedback = through(ws, "watch.vision")[-1]["payload"]
+        assert feedback["timeline_revision"] == 3 and feedback["subtitle_source"] == "hard"
+        assert feedback["has_description"] is False and "private" not in str(feedback)
+
+
+def test_chat_errors_identify_only_the_rejected_or_failed_turn(tmp_path: Path) -> None:
+    app = watch_app(tmp_path)
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("private failure")
+
+    app.state.chat_orchestrator.handle_chat_turn = fail
+    app.state.watch_service.ingest_keyframe = fail
+    with TestClient(app).websocket_connect("/ws/v1/watch/room/watch-1?token=tok") as ws:
+        send(ws, "watch.keyframe", "frame-1", watch_session_id="watch-1",
+             position_ms=6000, image_base64="ZmFrZQ==")
+        watch_error = through(ws, "error")[-1]["payload"]
+        assert watch_error["code"] == "watch_failed" and "turn_id" not in watch_error
+        for turn, code, options in [
+            ("bad-text", "invalid_payload", {"text": " "}),
+            ("bad-room", "invalid_watch_session", {"text": "ok", "watch_session_id": "other"}),
+            ("bad-speaker", "invalid_target_persona", {"text": "ok", "target_persona_id": "other"}),
+            ("x" * 128, "chat_failed", {"text": "ok"}),
+        ]:
+            send(ws, "chat.send", turn, **options)
+            error = through(ws, "error")[-1]["payload"]
+            assert error["code"] == code and error.get("turn_id") == turn
+            assert "private failure" not in str(error)
+        send(ws, "chat.send", "y" * 129, text="ok")
+        fallback = through(ws, "error")[-1]["payload"]["turn_id"]
+        assert UUID(fallback).version == 4 and str(UUID(fallback)) == fallback
+
+
 def test_bad_watch_payloads_and_unknown_sessions_keep_connection(tmp_path: Path) -> None:
     app = watch_app(tmp_path)
     with TestClient(app).websocket_connect("/ws/v1/session/persona-default?token=tok") as ws:
@@ -323,6 +739,8 @@ def test_bad_watch_payloads_and_unknown_sessions_keep_connection(tmp_path: Path)
         ]:
             send(ws, kind, **payload)
             error = through(ws, "error")[-1]["payload"]
+            if kind == "chat.send":
+                assert error.pop("turn_id") == "event"
             assert set(error) == {"code", "message", "retryable"}
             assert error["retryable"] is False
         send(ws, "chat.send", "valid", text="你好")
@@ -438,7 +856,7 @@ def test_oversized_client_turn_id_gets_server_fallback(tmp_path: Path) -> None:
         send(ws, "chat.send", message_id, text="你好")
         events = through(ws, "chat.done")
         fallback = events[-1]["payload"]["turn_id"]
-        assert fallback and len(fallback) <= 128 and fallback != message_id
+        assert UUID(fallback).version == 4 and str(UUID(fallback)) == fallback
         assert all(event["payload"].get("turn_id", fallback) == fallback for event in events)
         for blank in ("", "   "):
             send(ws, "chat.send", blank, text="仍保持连接")
@@ -447,3 +865,209 @@ def test_oversized_client_turn_id_gets_server_fallback(tmp_path: Path) -> None:
             assert error["retryable"] is False
         send(ws, "chat.send", "valid-after-blank", text="仍然可用")
         assert through(ws, "chat.done")[-1]["payload"]["turn_id"] == "valid-after-blank"
+
+
+def test_pc_subtitle_sample_uses_1200ms_and_keeps_single_flight(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), WatchLLM())
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "本地测试"}, proactive_mode="quiet")["id"]
+    entered, release, first_saved, second_saved, third_saved = (Event() for _ in range(5))
+    calls: list[int] = []
+    positions: list[int] = []
+
+    async def local(width: int, height: int, pixels: bytes) -> str:
+        calls.append(len(pixels))
+        if len(calls) == 1:
+            entered.set()
+            await asyncio.to_thread(release.wait, 2)
+            return "私密条带文字"
+        return "第二条私密文字"
+
+    original = service.remember_ocr
+
+    def capture(session_id: str, position_ms: int, text: str) -> None:
+        original(session_id, position_ms, text)
+        positions.append(position_ms)
+        event = {5000: first_saved, 6200: second_saved, 7400: third_saved}.get(position_ms)
+        if event is not None:
+            event.set()
+
+    monkeypatch.setattr("app.api.ws_session.read_local_strip", local)
+    monkeypatch.setattr(service, "remember_ocr", capture)
+    gray8 = "AAAA" * 6826 + "AAA="
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        point = {"watch_session_id": sid, "spoiler_guard": False}
+        send(ws, "watch.state", **point, position_ms=5000)
+        send(ws, "watch.subtitle_sample", watch_session_id=sid, position_ms=5000, width=320, height=64, gray8=gray8)
+        assert entered.wait(2)
+
+        # At 1200ms the sample is due, but the first OCR is still running.
+        send(ws, "watch.state", **point, position_ms=6200)
+        send(ws, "watch.subtitle_sample", **point, position_ms=6200, width=320, height=64, gray8=gray8)
+        send(ws, "test.barrier")
+        assert through(ws, "error")[-1]["payload"]["code"] == "unknown_message_type"
+        assert not second_saved.is_set()
+        release.set()
+        assert first_saved.wait(2)
+        send(ws, "watch.subtitle_sample", **point, position_ms=6200, width=320, height=64, gray8=gray8)
+        assert second_saved.wait(2)
+
+        # Playback-clock spacing is exactly 1200ms; one millisecond earlier is rejected.
+        send(ws, "watch.state", **point, position_ms=7399)
+        send(ws, "watch.subtitle_sample", **point, position_ms=7399, width=320, height=64, gray8=gray8)
+        send(ws, "test.barrier")
+        assert through(ws, "error")[-1]["payload"]["code"] == "unknown_message_type"
+        assert positions == [5000, 6200]
+        send(ws, "watch.state", **point, position_ms=7400)
+        send(ws, "watch.subtitle_sample", **point, position_ms=7400, width=320, height=64, gray8=gray8)
+        assert third_saved.wait(2)
+        assert calls == [320 * 64] * 3
+        assert positions == [5000, 6200, 7400]
+
+
+def test_pc_turn_diagnostics_are_allowlisted_and_ignore_stale_frame(tmp_path: Path, monkeypatch, caplog) -> None:
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), WatchLLM())
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "PRIVATE_MEDIA"}, proactive_mode="quiet")["id"]
+    ocr_saved = Event()
+    original_remember = service.remember_ocr
+
+    async def local(width: int, height: int, pixels: bytes) -> str:
+        return "PRIVATE_OCR_TEXT"
+
+    def remember(session_id: str, position_ms: int, text: str) -> None:
+        original_remember(session_id, position_ms, text)
+        ocr_saved.set()
+
+    frame_results = iter((
+        {"vision_status": "stale"},
+        {"vision_status": "ready", "subtitle_source": "hard", "local_ocr": True,
+         "visual_description": "PRIVATE_VISION_TEXT"},
+    ))
+
+    async def ingest_frame(update: WatchKeyframeUpdate) -> dict[str, Any]:
+        return next(frame_results)
+
+    monkeypatch.setattr("app.api.ws_session.read_local_strip", local)
+    monkeypatch.setattr(service, "remember_ocr", remember)
+    monkeypatch.setattr(service, "ingest_keyframe", ingest_frame)
+    caplog.set_level(logging.INFO, logger="app.api.ws_session")
+    gray8 = "AAAA" * 6826 + "AAA="
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        send(ws, "watch.state", watch_session_id=sid, position_ms=5000, spoiler_guard=False)
+        send(ws, "watch.subtitle_sample", watch_session_id=sid, position_ms=5000, width=320, height=64, gray8=gray8)
+        assert ocr_saved.wait(2)
+
+        send(ws, "watch.state", watch_session_id=sid, position_ms=8000, spoiler_guard=False, user_turn=True)
+        send(ws, "watch.subtitle_window", watch_session_id=sid, position_ms=8000,
+             cues=[{"start_ms": 7900, "end_ms": 8000, "text": "PRIVATE_WINDOW_TEXT"},
+                   {"start_ms": 8001, "end_ms": 8002, "text": "PRIVATE_FUTURE_TEXT"}])
+        send(ws, "watch.keyframe", "private-stale-frame-id", watch_session_id=sid, position_ms=8000,
+             reason="user_ask", image_base64="PRIVATE_STALE_IMAGE")
+        send(ws, "watch.keyframe", "private-good-frame-id", watch_session_id=sid, position_ms=8000,
+             reason="user_ask", image_base64="PRIVATE_GOOD_IMAGE")
+        send(ws, "chat.send", "private-turn-id", text="PRIVATE_QUESTION_TEXT", use_tools=False)
+        events = through(ws, "chat.done")
+
+    assert sum(event["type"] == "watch.vision" for event in events) == 1
+    assert "subtitle_received=2" in caplog.text and "subtitle_accepted=1" in caplog.text
+    assert all(value in caplog.text for value in (
+        "vision_status=ready", "vision_source=hard", "local_ocr=True", "vision_reason=user_ask", "strip_ocr=has_text",
+    ))
+    assert "PRIVATE_" not in caplog.text
+
+
+@pytest.mark.parametrize("next_position", [4000, 6000], ids=["rewind", "forward"])
+def test_pc_inflight_strip_cannot_enter_question(tmp_path: Path, monkeypatch, caplog, next_position: int) -> None:
+    llm = WatchLLM()
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), llm)
+    service = app.state.watch_service
+    sid = service.create_session(
+        "persona-default", "webhtv_pc", {"title": "测试", "media_key": "synthetic"}, proactive_mode="quiet",
+    )["id"]
+    entered = Event()
+    release = asyncio.Event()
+    ocr_task = None
+    saved = []
+
+    async def local(width: int, height: int, pixels: bytes) -> str:
+        nonlocal ocr_task
+        ocr_task = asyncio.current_task()
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            # Simulate an OCR provider that returns a late result despite cancellation.
+            await release.wait()
+        return "旧条带内容"
+
+    async def frame(update: WatchKeyframeUpdate) -> dict:
+        release.set()
+        assert ocr_task is not None
+        await ocr_task
+        return {"vision_status": "empty"}
+
+    monkeypatch.setattr("app.api.ws_session.read_local_strip", local)
+    monkeypatch.setattr(service, "remember_ocr", lambda *args: saved.append(args))
+    monkeypatch.setattr(service, "ingest_keyframe", frame)
+    caplog.set_level(logging.INFO, logger="app.api.ws_session")
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        point = {"watch_session_id": sid, "spoiler_guard": False}
+        send(ws, "watch.state", **point, position_ms=5000)
+        send(ws, "watch.subtitle_sample", **point, position_ms=5000, width=320, height=64, gray8="AAAA" * 6826 + "AAA=")
+        assert entered.wait(2)
+        send(ws, "watch.state", **point, position_ms=next_position, user_turn=True)
+        send(ws, "watch.keyframe", watch_session_id=sid, position_ms=next_position,
+             reason="user_ask", image_base64="ZmFrZQ==")
+        send(ws, "chat.send", text="现在呢", use_tools=False)
+        through(ws, "chat.done")
+    assert not saved
+    assert "旧条带内容" not in str(llm.prompts)
+    assert "strip_ocr=not_requested" in caplog.text
+
+
+@pytest.mark.parametrize("strip_status, frame_status", [("no_text", "unknown"), ("failed", "stale")])
+def test_pc_turn_logs_only_latest_frame_and_fixed_ocr_result(
+    tmp_path: Path, monkeypatch, caplog, strip_status: str, frame_status: str,
+) -> None:
+    app = create_app(Settings(data_dir=tmp_path, api_token="tok"), WatchLLM())
+    service = app.state.watch_service
+    sid = service.create_session("persona-default", "webhtv_pc", {"title": "测试"}, proactive_mode="quiet")["id"]
+    strip_done = Event()
+
+    async def local(width: int, height: int, pixels: bytes) -> str:
+        asyncio.current_task().add_done_callback(lambda _: strip_done.set())
+        if strip_status == "failed":
+            raise RuntimeError("PRIVATE_OCR_EXCEPTION")
+        return ""
+
+    async def frame(update: WatchKeyframeUpdate) -> dict:
+        if update.image_base64 == "FIRST_IMAGE":
+            return {"vision_status": "ready", "subtitle_source": "hard", "local_ocr": True}
+        return {
+            "vision_status": "stale" if frame_status == "stale" else "PRIVATE_STATUS",
+            "subtitle_source": "PRIVATE_SOURCE", "local_ocr": "PRIVATE_BOOLEAN",
+        }
+
+    monkeypatch.setattr("app.api.ws_session.read_local_strip", local)
+    monkeypatch.setattr(service, "ingest_keyframe", frame)
+    caplog.set_level(logging.INFO, logger="app.api.ws_session")
+    with TestClient(app).websocket_connect(f"/ws/v1/watch/room/{sid}?token=tok") as ws:
+        point = {"watch_session_id": sid, "position_ms": 5000}
+        send(ws, "watch.state", **point, spoiler_guard=False)
+        send(ws, "watch.subtitle_sample", **point, width=320, height=64, gray8="AAAA" * 6826 + "AAA=")
+        assert strip_done.wait(2)
+        send(ws, "watch.state", **point, spoiler_guard=False, user_turn=True)
+        send(ws, "watch.subtitle_window", **point, cues=[])
+        send(ws, "watch.keyframe", **point, image_base64="FIRST_IMAGE", reason="user_ask")
+        through(ws, "watch.vision")
+        send(ws, "watch.keyframe", **point, image_base64="PRIVATE_SECOND_IMAGE", reason="user_ask")
+        send(ws, "chat.send", text="现在呢", use_tools=False)
+        events = through(ws, "chat.done")
+    assert not any(event["type"] == "watch.vision" for event in events)
+    messages = [record.getMessage() for record in caplog.records if record.name == "app.api.ws_session"]
+    assert len(messages) == 1
+    assert "subtitle_received=0 subtitle_accepted=0" in messages[0]
+    assert f"vision_status={frame_status} vision_source=none local_ocr=False" in messages[0]
+    assert f"vision_reason=user_ask strip_ocr={strip_status}" in messages[0]
+    assert "PRIVATE_" not in messages[0]

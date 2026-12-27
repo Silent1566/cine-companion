@@ -1,0 +1,10 @@
+{
+  "id": "windows-sapi-voice",
+  "name": "Windows 系统朗读",
+  "version": "1.0.0",
+  "api_version": "1",
+  "author": "CineCompanion",
+  "description": "使用后端 Windows 的系统语音合成 WAV。音色填 plugin:windows-sapi-voice:sapi；不可用时回到默认语音服务。",
+  "permissions": ["voice_synthesis"],
+  "contributes": {"voice_providers": ["sapi"]}
+}

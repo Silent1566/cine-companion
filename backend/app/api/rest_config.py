@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
 from starlette.concurrency import run_in_threadpool
 
 from app.auth import verify_ws_token
+from app.llm.capabilities import ASSOCIATION_KEY, CAPABILITY_CATALOG, ModelAssociation
 from app.llm.openai_client import (
     GatewayTestError,
     OpenAICompatClient,
@@ -34,6 +35,7 @@ class SlotUpdate(BaseModel):
     model: str | None = None
     api_key: SecretStr | None = None
     options: dict | None = None
+    association: ModelAssociation | None = None
 
     def apply(self, current: SlotConfig | None, *, require_chat_target: bool = False) -> SlotConfig:
         provider = self.provider.strip() if self.provider is not None else None
@@ -44,7 +46,11 @@ class SlotUpdate(BaseModel):
                 detail = "请填写模型服务商（例如 openai）。" if require_chat_target else "provider is required for a new slot"
                 raise HTTPException(status_code=422, detail=detail)
             current = SlotConfig(self.slot, provider)
-        values = self.model_dump(exclude_none=True, exclude={"slot", "api_key"})
+        if ASSOCIATION_KEY in (self.options or {}):
+            raise HTTPException(status_code=422, detail="请使用独立的能力关联字段。")
+        if self.association is not None and self.slot != "chat":
+            raise HTTPException(status_code=422, detail="只有对话模型可以关联其他能力。")
+        values = self.model_dump(exclude_none=True, exclude={"slot", "api_key", "association"})
         if provider is not None:
             values["provider"] = provider
         if self.slot == "chat":
@@ -80,7 +86,18 @@ class SlotUpdate(BaseModel):
                     raise HTTPException(status_code=422, detail="模型密钥（API Key）格式不正确，不能包含换行或非 ASCII 字符。")
                 raw_key = raw_key.strip()
             values["api_key"] = raw_key
-        return replace(current, **values)
+        updated = replace(current, **values)
+        if self.association is not None:
+            try:
+                if self.association.slots:
+                    updated = replace(updated, base_url=normalize_openai_base_url(updated.base_url))
+                self.association.check(updated.target)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+            return replace(updated, association=self.association)
+        if current.association is not None and current.target != updated.target:
+            return replace(updated, association=ModelAssociation(slots=()))
+        return updated
 
 
 class SlotUpdates(BaseModel):
@@ -104,8 +121,11 @@ updates_adapter = TypeAdapter(SlotUpdate | SlotUpdates)
 
 
 @router.get("/config/providers")
-def list_providers(request: Request) -> dict:
-    return {"slots": request.app.state.model_router.list_redacted()}
+def list_providers(request: Request, include_catalog: bool = False) -> dict:
+    result = {"slots": request.app.state.model_router.list_redacted()}
+    if include_catalog:
+        result["capability_catalog"] = CAPABILITY_CATALOG
+    return result
 
 
 def _save_slots(model_router: ModelRouter, updates: list[SlotUpdate]) -> dict:

@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import (
     rest_cine,
     rest_config,
+    rest_film,
     rest_local_ai,
     rest_mcp,
     rest_memories,
@@ -22,12 +23,15 @@ from app.auth import require_auth
 from app.avatar.assets import AvatarAssetStore
 from app.chat.orchestrator import ChatOrchestrator
 from app.cine.adapters import CineCatalogService, DoubanAdapter, TmdbAdapter
+from app.cine.film_store import FilmStore
 from app.cine.recommender import CineRecommender
 from app.config import Settings
 from app.db.database import Database
 from app.llm.openai_client import OpenAICompatClient
 from app.llm.router import SLOTS, LLMClient, ModelRouter
 from app.local_ai.manager import LocalModelManager
+from app.local_ai.film import FilmLocal
+from app.watch.film import FilmKnowledge
 from app.mcp.manager import McpToolManager
 from app.mcp.store import McpServerStore
 from app.memory.consolidator import MemoryConsolidator
@@ -62,6 +66,7 @@ def create_app(
         try:
             yield
         finally:
+            await film.close()
             await local_ai_manager.aclose()
 
     app = FastAPI(title="CineCompanion", version="0.1.0", lifespan=lifespan)
@@ -73,13 +78,15 @@ def create_app(
     app.state.plugin_manager = plugin_manager
     voice_service = VoiceService(
         model_router, tts_override=tts_override, stt_override=stt_override,
+        plugin_manager=plugin_manager,
     )
     app.state.voice_service = voice_service
     app.state.avatar_store = AvatarAssetStore(db, settings.data_dir / "assets" / "avatars")
     llm_client = llm_override or OpenAICompatClient(model_router)
     app.state.llm_client = llm_client
-    cine_catalog = CineCatalogService(db, TmdbAdapter(model_router), DoubanAdapter(model_router))
+    cine_catalog = CineCatalogService(db, TmdbAdapter(model_router), DoubanAdapter(model_router), plugins=plugin_manager)
     app.state.cine_catalog = cine_catalog
+    film = app.state.film = FilmKnowledge(FilmStore(db), FilmLocal(), cine_catalog)
     mcp_store = McpServerStore(db)
     mcp_manager = McpToolManager(mcp_store, cine_catalog=cine_catalog, plugin_manager=plugin_manager)
     app.state.mcp_store = mcp_store
@@ -97,12 +104,14 @@ def create_app(
     app.state.consolidator = consolidator
     watch_service = WatchSessionService(
         db, memory_store, bond_engine, consolidator=consolidator, llm_client=llm_client,
+        film=film,
     )
     app.state.watch_service = watch_service
     app.state.chat_orchestrator = ChatOrchestrator(
         db, memory_store, bond_engine, consolidator, llm_client, voice_service,
         tool_manager=mcp_manager,
         watch_service=watch_service,
+        film=film,
         plugin_manager=plugin_manager,
     )
     app.include_router(rest_config.router, dependencies=[Depends(require_auth)])
@@ -111,6 +120,7 @@ def create_app(
     app.include_router(rest_mcp.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_plugins.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_cine.router, dependencies=[Depends(require_auth)])
+    app.include_router(rest_film.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_personas.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_memories.router, dependencies=[Depends(require_auth)])
     app.include_router(rest_watch.router, dependencies=[Depends(require_auth)])

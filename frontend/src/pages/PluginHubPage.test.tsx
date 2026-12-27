@@ -94,8 +94,21 @@ describe("PluginHubPage server rendering", () => {
     expect(installed).not.toContain("一键安装并启用");
   });
 
+  it("separates local community review and upgrade from one-click official installs", () => {
+    const local = { ...item, official: false, compatible: true, digest: "reviewed" };
+    const offer = renderCard(local);
+    expect(offer).toContain("审查并安装");
+    expect(offer).not.toContain("一键安装并启用");
+    const update = { ...local, installed: true, update_available: true };
+    expect(renderCard(update)).toContain("审查并升级");
+    const incompatible = { ...local, compatible: false, compatibility_error: "不兼容 SDK" };
+    expect(renderCard(incompatible)).toContain("不兼容 SDK");
+    expect(renderCard(incompatible)).not.toContain("审查并安装");
+  });
+
   it("offers ZIP and directory import alongside a manifest example", () => {
     const html = renderToStaticMarkup(<PluginImport {...actions} />);
+    expect(html).toContain("没有沙箱");
     expect(html).toContain('type="file"');
     expect(html).toContain('accept=".zip');
     for (const text of ["本地目录", "manifest.json", "plugin.py", "api_version", "contributes"]) expect(html).toContain(text);

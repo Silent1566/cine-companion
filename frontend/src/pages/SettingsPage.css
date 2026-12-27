@@ -121,6 +121,42 @@
   gap: 13px;
 }
 
+.model-capabilities {
+  min-width: 0;
+  margin: 0;
+  padding: 11px 14px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.model-capabilities legend { padding: 0 6px; font-size: 13px; font-weight: 650; color: var(--ink); }
+.model-capabilities .cap-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  color: var(--muted); font-size: 12px; line-height: 1.6;
+}
+.model-capabilities .field-hint { margin: 6px 0 10px; }
+.cap-choices {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(168px, 100%), 1fr));
+  gap: 5px 12px;
+}
+.model-capabilities .cap-choice {
+  display: flex; flex-direction: row; align-items: flex-start; gap: 8px;
+  padding: 6px 0; font-size: 12.5px; line-height: 1.5; cursor: pointer;
+}
+.cap-choice input[type="checkbox"] {
+  width: 16px; height: 16px; flex: none; accent-color: var(--amber); margin: 2px 0 0; padding: 0;
+}
+.cap-choice small { display: block; margin-top: 2px; color: var(--dim); font-size: 11px; }
+.cap-choice input:checked + span { color: var(--amber); }
+.cap-choice input:disabled + span { color: var(--dim); cursor: default; }
+.cap-destination {
+  margin-top: 10px; padding: 10px 12px; border-left: 3px solid var(--line);
+  color: var(--muted); font-size: 12px; line-height: 1.65; overflow-wrap: anywhere;
+}
+.cap-destination.remote { color: #f1d29b; background: #30261a; border-color: var(--amber); }
+.cap-destination .checkbox-inline { margin-top: 6px; color: var(--ink); font-size: 12.5px; }
+.cap-destination input[type="checkbox"] { flex: none; }
+.cap-destination bdi { font-weight: 650; }
+
 .chat-model-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -375,3 +411,35 @@
     align-items: flex-start;
   }
 }
+.webhtv-integration {
+  border-color: #5b4c33;
+  background: linear-gradient(180deg, rgba(213, 173, 112, 0.07) 0%, var(--panel) 48%);
+}
+.webhtv-integration > summary { list-style: none; }
+.webhtv-integration > summary::-webkit-details-marker { display: none; }
+.webhtv-summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; cursor: pointer; }
+.webhtv-summary > div { min-width: 0; }
+.webhtv-summary h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; font-size: 15px; }
+.webhtv-summary h2 svg { color: var(--amber); }
+.webhtv-summary p { margin: 0; color: #a09a90; font-size: 10.5px; }
+.webhtv-content { margin-top: 12px; }
+.webhtv-content > p { margin: 10px 0 0; color: #b5aea2; font-size: 11px; line-height: 1.55; }
+.webhtv-integration .webhtv-auth, .webhtv-integration .webhtv-mcp { display: flex; align-items: flex-start; gap: 7px; }
+.webhtv-auth svg { color: #b7dfc0; flex: 0 0 auto; margin-top: 1px; }
+.webhtv-not-connected { border-left: 2px solid #8f6930; padding-left: 9px; }
+.webhtv-remote { border-left: 2px solid #a36b5d; padding-left: 9px; }
+.webhtv-address { display: grid; gap: 6px; margin-top: 13px; padding: 11px; border: 1px solid #4e473d; border-radius: 10px; background: #211f1b; }
+.webhtv-address label, .webhtv-roles strong, .webhtv-paths strong { color: var(--ink); font-size: 11px; font-weight: 700; }
+.webhtv-address > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.webhtv-address code { flex: 1 1 250px; color: #f1d9ab; font-size: 12px; }
+.webhtv-address small { color: var(--dim); font-size: 10px; line-height: 1.5; }
+.webhtv-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.webhtv-actions > span { color: var(--dim); font-size: 10px; }
+.webhtv-feedback { color: #b7dfc0 !important; }
+.webhtv-roles, .webhtv-paths { margin-top: 13px; padding-top: 11px; border-top: 1px solid var(--line); }
+.webhtv-roles ul { display: flex; gap: 6px; flex-wrap: wrap; padding: 0; margin: 7px 0 0; list-style: none; }
+.webhtv-roles li { padding: 4px 8px; border: 1px solid #4b473e; border-radius: 999px; color: #d5cbb9; background: #262624; font-size: 10px; }
+.webhtv-paths strong { display: flex; align-items: center; gap: 6px; }
+.webhtv-paths p { margin: 7px 0 0; color: #d5cbb9; font-size: 11px; }
+.webhtv-mcp { color: #aaa399 !important; }
+.webhtv-mcp svg { flex: 0 0 auto; color: #d9bd89; }

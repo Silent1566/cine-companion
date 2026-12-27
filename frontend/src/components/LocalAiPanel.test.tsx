@@ -111,7 +111,7 @@ describe("local AI catalog", () => {
     expect(button).not.toContain("disabled");
     expect(html).toContain("检测并下载");
     const installed = catalog({ ...offline, models: [light] });
-    expect(installed).toMatch(/<button[^>]*disabled[^>]*>设为对话模型/);
+    expect(installed).toMatch(/<button[^>]*disabled[^>]*>试跑对话模型/);
   });
 
   it.each([true, false])("guides only the selected card when ollama_installed is %s", installed => {
@@ -132,8 +132,30 @@ describe("local AI catalog", () => {
     expect(offsets[0]).toBeGreaterThan(-1);
     expect(offsets).toEqual([...offsets].sort((a, b) => a - b));
     expect(html.match(/性价比推荐/g)).toHaveLength(1);
-    for (const label of ["本机推荐", "中文对话", "建议 8 GB 内存", "一键下载安装", "设为对话模型", "设为轻任务模型", "删除"]) {
+    for (const label of ["本机推荐", "中文对话", "建议 8 GB 内存", "一键下载安装", "试跑对话模型", "试跑轻任务模型", "删除"]) {
       expect(html).toContain(label);
+    }
+  });
+
+  it("requires explicit confirmation after a passing trial and offers a safe rollback", () => {
+    const trial = { ok: true, model_id: "q2", slot: "chat", trial_id: "ticket-1", duration_ms: 120 } as const;
+    const html = renderToStaticMarkup(<LocalAiCatalog status={{ ...status, models: [light] }} onAction={() => undefined}
+      trial={trial} rollback={{ memory: "switch-1" }} />);
+    expect(html).toContain("确认切换为对话模型");
+    expect(html).toContain("回退上一配置");
+    expect(html).toContain("限时无历史试跑通过");
+  });
+
+  it("never offers confirmation on another card or after a failed probe", () => {
+    for (const trial of [
+      { ok: true, model_id: "q4", slot: "chat", trial_id: "private-ticket", duration_ms: 1 },
+      { ok: false, model_id: "q2", slot: "chat", reason: "probe_failed", duration_ms: 1 },
+    ] as const) {
+      const html = renderToStaticMarkup(<LocalAiCatalog status={{ ...status, models: [light] }}
+        onAction={() => undefined} trial={trial} />);
+      expect(html).not.toContain("确认切换");
+      expect(html).not.toContain("private-ticket");
+      if (!trial.ok) expect(html).toContain("未切换");
     }
   });
 
@@ -155,6 +177,23 @@ describe("local AI catalog", () => {
     const failure = catalog({ models: [base], jobs: [{ ...job, status: "failed", error: "磁盘空间不足" }] });
     expect(failure).toContain("磁盘空间不足");
     expect(failure).toContain("一键下载安装");
+  });
+});
+
+describe("local model switching API", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("sends only model, slot and matching receipts, never the legacy activation request", async () => {
+    const post = vi.spyOn(api, "post").mockResolvedValue({});
+    const { localAiTrials } = await import("../api/localAiTrials");
+    await localAiTrials.trial("q2", "memory");
+    await localAiTrials.confirm("q2", "memory", "ticket");
+    await localAiTrials.rollback("memory", "revision");
+    expect(post.mock.calls).toEqual([
+      ["/api/v1/local-ai/trial", { model_id: "q2", slot: "memory" }],
+      ["/api/v1/local-ai/confirm", { model_id: "q2", slot: "memory", trial_id: "ticket" }],
+      ["/api/v1/local-ai/rollback", { slot: "memory", rollback_id: "revision" }],
+    ]);
   });
 });
 

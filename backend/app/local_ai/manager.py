@@ -20,6 +20,7 @@ from app.db.database import Database
 from app.diagnostics import DiagnosticLog
 from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
 
+from . import hardware, trials
 from .catalog import CATALOG_BY_ID, LOCAL_MODEL_CATALOG, LocalModelSpec
 from .hardware import OLLAMA_BASE_URL, HardwareDetector
 
@@ -82,6 +83,10 @@ class LocalModelManager:
         self._jobs: dict[str, dict] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._deleting: set[str] = set()
+        self._routing_lock = asyncio.Lock()
+        self._trials: dict[str, trials.Trial] = {}
+        self._rollback: dict[str, trials.Rollback] = {}
+        self._last_trial: dict | None = None
         self.event_log = DiagnosticLog()
 
     async def aclose(self) -> None:
@@ -155,7 +160,8 @@ class LocalModelManager:
                 "status": status, "active_slots": active[spec.id], "local_path": path, "error": error,
             })
         return {"hardware": hardware, "models": models, "active_routing": routes,
-                "jobs": [job.copy() for job in reversed(self._jobs.values())]}
+                "jobs": [job.copy() for job in reversed(self._jobs.values())],
+                "rollback": self._rollback_ids()}
 
     def _record(self, spec: LocalModelSpec, path: str, size: int) -> None:
         with closing(self.db.connect()) as conn, conn:
@@ -203,12 +209,14 @@ class LocalModelManager:
                 }
                 for job in status["jobs"]
             ],
+            "last_trial": self._last_trial,
             "recent_events": self.event_log.snapshot(),
             "privacy": "仅含硬件和运行状态，不含聊天正文、画面、字幕、密钥、服务地址、原始错误或本机路径。",
         }
 
     async def start_install(self, model_id: str) -> dict:
         spec = _spec(model_id)
+        self._check_available(spec)
         if model_id in self._deleting:
             raise ValueError("正在删除该模型。")
         if model_id in self._tasks:
@@ -321,6 +329,7 @@ class LocalModelManager:
     async def activate(self, model_id: str, slots: list[str] | None = None, voice_id: str | None = None,
                        ollama_base_url: str | None = None) -> dict:
         spec = _spec(model_id)
+        self._check_available(spec)
         if model_id in self._deleting:
             raise ValueError("正在删除该模型。")
         if spec.kind == "llm":
@@ -336,6 +345,8 @@ class LocalModelManager:
                 self.router.upsert_slot(SlotConfig(
                     slot, "ollama", f"{base}/v1", spec.model_tag, api_key="", options={"local_model_id": spec.id},
                 ))
+                self._trials.pop(slot, None)
+                self._rollback.pop(slot, None)
         else:
             slots = [spec.kind]
             record = self._records().get(spec.id)
@@ -350,8 +361,114 @@ class LocalModelManager:
             self.router.upsert_slot(SlotConfig(spec.kind, "local_sherpa", model=spec.id, options=options))
         return {"activated": True, "model_id": spec.id, "slots": slots}
 
+    def _check_available(self, spec: LocalModelSpec) -> None:
+        if spec.kind == "llm" and self._routing_lock.locked():
+            raise ValueError("正在验证本地模型，请稍后再试。")
+
+    def _trial_target(self, model_id: str, slot: str) -> tuple[LocalModelSpec, SlotConfig]:
+        spec = _spec(model_id)
+        if spec.kind != "llm" or slot not in ("chat", "memory"):
+            raise ValueError("请选择对话或轻任务语言模型。")
+        self._check_available(spec)
+        if model_id in self._tasks or model_id in self._deleting:
+            raise ValueError("模型正在安装或删除中。")
+        return spec, SlotConfig(slot, "ollama", f"{hardware.OLLAMA_BASE_URL}/v1", spec.model_tag,
+                                options={"local_model_id": spec.id})
+
+    async def trial_model(self, model_id: str, slot: str) -> dict:
+        spec, target = self._trial_target(model_id, slot)
+        async with self._routing_lock:
+            self._trials.pop(slot, None)  # Even a failed retry supersedes the previous result.
+            previous = self.router.get_configured_slot(slot)
+            if previous == target:
+                raise ValueError("该槽位已在使用此模型。")
+            started = monotonic()
+            try:
+                async with asyncio.timeout(trials.PROBE_SECONDS), self._http(spec) as client:
+                    digest = await trials.probe(client, target)
+            except trials.ProbeFailure as failure:
+                reason = failure.args[0]
+            except (TimeoutError, httpx.TimeoutException):
+                reason = "timeout"
+            except Exception:
+                reason = "probe_failed"
+            else:
+                reason = "passed"
+            duration = min(trials.PROBE_SECONDS * 1000, max(0, int((monotonic() - started) * 1000)))
+            self._last_trial = {"ok": reason == "passed", "model_id": spec.id, "slot": slot,
+                                "reason": reason, "duration_ms": duration}
+            if reason != "passed":
+                return self._last_trial.copy()
+            ticket = trials.Trial(uuid4().hex, monotonic() + trials.TICKET_SECONDS, previous, target, digest)
+            self._trials[slot] = ticket
+            return {**self._last_trial, "trial_id": ticket.id}
+
+    async def _local_digest(self, client: httpx.AsyncClient, previous: SlotConfig | None,
+                            active: SlotConfig) -> str | None:
+        # Never contact a previous cloud gateway or send its credentials.
+        if previous is None or previous.provider != "ollama" or previous.base_url != active.base_url:
+            return None
+        if any(_spec(mid).model_tag == previous.model for mid in self._deleting | self._tasks.keys()):
+            raise ValueError("上一模型正在安装或删除中。")
+        return await trials.installed_digest(client, previous)
+
+    async def confirm_trial(self, model_id: str, slot: str, trial_id: str) -> dict:
+        spec, target = self._trial_target(model_id, slot)
+        async with self._routing_lock:
+            ticket = self._trials.get(slot)
+            if not ticket or ticket.id != trial_id:
+                raise ValueError("试跑结果无效，请重新试跑。")
+            del self._trials[slot]
+            if ticket.target != target or monotonic() >= ticket.expires:
+                raise ValueError("试跑结果已失效，请重新试跑。")
+            try:
+                async with asyncio.timeout(3), self._http(spec) as client:
+                    previous_digest = await self._local_digest(client, ticket.previous, target)
+                    digest = await trials.installed_digest(client, target)
+            except Exception:
+                raise ValueError("无法验证本地运行时，请重新试跑。") from None
+            # No await between the final persisted-slot check and the synchronous router write.
+            if (digest != ticket.digest or monotonic() >= ticket.expires
+                    or self.router.get_configured_slot(slot) != ticket.previous):
+                raise ValueError("模型或当前配置已变化，请重新试跑。")
+            self.router.upsert_slot(target)
+            self._rollback[slot] = trials.Rollback(uuid4().hex, ticket.previous, target, previous_digest)
+            return {"activated": True, "model_id": spec.id, "slots": [slot], "rollback_available": True}
+
+    def _rollback_ids(self) -> dict[str, str]:
+        for slot, undo in list(self._rollback.items()):
+            if self.router.get_configured_slot(slot) != undo.active:
+                del self._rollback[slot]
+        return {slot: undo.id for slot, undo in self._rollback.items()}
+
+    async def rollback_slot(self, slot: str, rollback_id: str) -> dict:
+        if self._routing_lock.locked() or self._rollback_ids().get(slot) != rollback_id:
+            raise ValueError("当前配置已变化或正在验证，未回退。")
+        async with self._routing_lock:
+            undo = self._rollback[slot]
+            previous = undo.previous
+            if previous is not None and undo.previous_digest is not None:
+                spec = _spec(undo.active.options["local_model_id"])
+                try:
+                    async with asyncio.timeout(3), self._http(spec) as client:
+                        digest = await self._local_digest(client, previous, undo.active)
+                except Exception:
+                    raise ValueError("无法验证上一模型，请检查安装状态。") from None
+                if digest != undo.previous_digest:
+                    raise ValueError("上一模型已变化，未回退。")
+            if self.router.get_configured_slot(slot) != undo.active:
+                raise ValueError("当前配置已变化，未回退。")
+            if previous is None:
+                self.router.delete_slot(slot)  # Restore inheritance, not the effective route.
+            else:
+                self.router.upsert_slot(previous)
+            self._trials.pop(slot, None)
+            del self._rollback[slot]
+            return {"restored": True, "slot": slot}
+
     async def delete_model(self, model_id: str) -> dict:
         spec = _spec(model_id)
+        self._check_available(spec)
         if model_id in self._tasks or model_id in self._deleting:
             raise ValueError("模型正在安装或删除中。")
         self._deleting.add(model_id)

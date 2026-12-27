@@ -1,0 +1,22 @@
+.film-knowledge, .film-knowledge .film-manager {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; font-size: 12px;
+}
+.film-knowledge { padding-top: 16px; border-top: 1px solid var(--line); }
+.film-knowledge .film-manager { border: 0; margin: 0; padding: 4px 0; }
+.film-knowledge .film-row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.film-knowledge .film-row p { align-self: center; margin-right: auto; }
+.film-knowledge .film-field { flex: 1 1 190px; min-width: 0; }
+.film-knowledge label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.film-knowledge summary { width: fit-content; padding-block: 8px; color: var(--amber-bright); cursor: pointer; }
+.film-knowledge pre { white-space: pre-wrap; padding: 12px; border-radius: 8px; background: #171818; }
+.film-knowledge ul { list-style: none; margin: 0; padding: 0 4px; max-height: min(58vh, 560px); overflow: auto; }
+.film-knowledge li { display: grid; gap: 6px; padding: 12px 0; border-top: 1px solid var(--line); line-height: 1.6; }
+.film-knowledge .film-delete { color: var(--red); }
+.film-knowledge :is(button, input, textarea, select, summary):focus-visible { outline: 2px solid var(--amber-bright); outline-offset: 2px; }
+@container (max-width: 420px) {
+  .film-knowledge .film-field { flex-basis: 100%; }
+  .film-knowledge .film-row button { flex: 1 1 auto; }
+}
+@media (pointer: coarse) {
+  .film-knowledge :is(input, select, textarea, summary) { min-height: 44px; font-size: 16px; }
+}

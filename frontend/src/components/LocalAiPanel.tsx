@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AudioLines, Bot, Cpu, Download, RefreshCw, Trash2 } from "lucide-react";
 import { api, type HardwareProfile, type LocalAiDiagnostics, type LocalAiStatusResponse, type LocalInstallJob, type LocalModelItem } from "../api/client";
+import { localAiTrials, trialSlots, type TrialResult, type TrialSlot, type Rollbacks } from "../api/localAiTrials";
+import { FilmKnowledge } from "./FilmKnowledge";
 import "./LocalAiPanel.css";
 
 const tierOrder = { ultra_light: 0, best_value: 1, balanced: 2, flagship: 3 };
@@ -106,15 +108,26 @@ function InstallProgress({ job, name }: { job: LocalInstallJob; name: string }) 
   </div>;
 }
 
-// Activation actions are the exact, single routing slot to change.
-type ModelAction = "install" | "delete" | "chat" | "memory" | "tts" | "stt";
+type ModelAction = "install" | "delete" | "tts" | "stt" | "cancel"
+  | { type: "trial"; slot: TrialSlot }
+  | { type: "confirm" | "rollback"; slot: TrialSlot; id: string };
+const trialErrors: Record<string, string> = {
+  ollama_unavailable: "无法连接 Ollama，请启动后重新检测。",
+  model_not_found: "未找到该模型，请重新检测安装状态。",
+  model_changed: "模型已变化，请重新检测后再试。",
+  empty_response: "没有收到有效回复，请重新试跑。",
+  timeout: "试跑超时，请稍后再试。",
+};
 interface Actions {
+  trial?: TrialResult;
+  rollback?: Rollbacks;
+  pendingLabel?: string;
   busy?: string;
   setupModelId?: string;
   onAction: (modelId: string, action: ModelAction, voiceId?: string) => void;
 }
 
-function ModelCard({ model, job, recommended, hardware, busy, setupModelId, onAction }: Actions & {
+function ModelCard({ model, job, recommended, hardware, busy, setupModelId, onAction, trial, pendingLabel }: Actions & {
   model: LocalModelItem; job?: LocalInstallJob; recommended: boolean; hardware: HardwareProfile;
 }) {
   const [voiceId, setVoiceId] = useState(model.default_voice || model.voices?.[0]?.id);
@@ -128,22 +141,30 @@ function ModelCard({ model, job, recommended, hardware, busy, setupModelId, onAc
   const failed = job?.status === "failed" ? job.error || job.message || "下载失败，请重试。" : model.error;
   const disabled = Boolean(busy) || !engineOnline;
   const primary = recommended ? "button button-primary" : "button button-secondary";
+  const result = llm && model.installed && model.id === trial?.model_id ? trial : undefined;
 
   function controls() {
-    if (busy === model.id) return <span role="status">{needsOllama ? "正在检测 Ollama…" : "处理中…"}</span>;
+    if (busy === model.id) return <span role="status">{pendingLabel ?? (needsOllama ? "正在检测 Ollama…" : "处理中…")}</span>;
     if (!model.installed) return <button type="button" className={primary} disabled={Boolean(busy)} onClick={() => onAction(model.id, "install")}>
       <Download size={14} aria-hidden />{needsOllama ? (showSetup ? "检测并继续下载" : "检测并下载") : llm ? "一键下载安装" : "一键下载"}
     </button>;
+    if (result?.ok && result.trial_id) return <>
+      <button type="button" className="button button-primary" disabled={disabled || model.active_slots.includes(result.slot)}
+        onClick={() => onAction(model.id, { type: "confirm", slot: result.slot, id: result.trial_id })}>
+        确认切换为{labels[result.slot]}模型
+      </button>
+      <button type="button" className="text-button" disabled={Boolean(busy)} onClick={() => onAction(model.id, "cancel")}>取消</button>
+    </>;
     if (confirmDelete) return <>
       <span>删除本地模型文件？</span>
       <button type="button" className="text-button local-ai-delete" disabled={Boolean(busy)} onClick={() => { setConfirmDelete(false); onAction(model.id, "delete"); }}>确认删除</button>
       <button type="button" className="text-button" onClick={() => setConfirmDelete(false)}>取消</button>
     </>;
     return <>
-      {llm && <>
-        <button type="button" className={primary} disabled={disabled || model.active_slots.includes("chat")} onClick={() => onAction(model.id, "chat")}>设为对话模型</button>
-        <button type="button" className="button button-secondary" disabled={disabled || model.active_slots.includes("memory")} onClick={() => onAction(model.id, "memory")}>设为轻任务模型</button>
-      </>}
+      {llm && trialSlots.map(slot => <button key={slot} type="button" className={slot === "chat" ? primary : "button button-secondary"}
+        disabled={disabled || model.active_slots.includes(slot)} onClick={() => onAction(model.id, { type: "trial", slot })}>
+        试跑{labels[slot]}模型
+      </button>)}
       {model.kind === "tts" && <button type="button" className={primary} disabled={disabled} onClick={() => onAction(model.id, "tts", voiceId)}>设为本地语音</button>}
       {model.kind === "stt" && <button type="button" className={primary} disabled={disabled || model.active_slots.includes("stt")} onClick={() => onAction(model.id, "stt")}>设为本地听写</button>}
       <button type="button" className="text-button local-ai-delete" aria-label={`删除 ${model.name}`} disabled={Boolean(busy)} onClick={() => setConfirmDelete(true)}><Trash2 size={13} aria-hidden />删除</button>
@@ -171,6 +192,9 @@ function ModelCard({ model, job, recommended, hardware, busy, setupModelId, onAc
         {model.voices.map(voice => <option key={voice.id} value={voice.id}>{voice.label}</option>)}
       </select>
     </label>}
+    {result && !downloading && (result.ok
+      ? <p role="status">限时无历史试跑通过，用时 {result.duration_ms} 毫秒。请在 3 分钟内确认。</p>
+      : <p className="local-ai-error" role="alert">未切换。{trialErrors[result.reason] ?? "试跑失败，请检查 Ollama 后重试。"}</p>)}
     {!downloading && failed && <p className="local-ai-error" role="alert">{failed}</p>}
     {showSetup && <p className="local-ai-hint" role="status">
       {hardware.ollama_installed ? "Ollama 已安装但未启动。请在影伴后端主机上打开 Ollama 应用，或在终端运行 ollama serve。如需重装，"
@@ -182,7 +206,7 @@ function ModelCard({ model, job, recommended, hardware, busy, setupModelId, onAc
   </article>;
 }
 
-export function LocalAiCatalog({ status, ...actions }: Actions & { status: LocalAiStatusResponse }) {
+export function LocalAiCatalog({ status, rollback, ...actions }: Actions & { status: LocalAiStatusResponse }) {
   const { hardware, models, jobs } = status;
   const llms = models.filter(m => m.kind === "llm").sort((a, b) => tierOrder[a.tier] - tierOrder[b.tier]);
   const voices = models.filter(m => m.kind === "tts" || m.kind === "stt");
@@ -195,7 +219,18 @@ export function LocalAiCatalog({ status, ...actions }: Actions & { status: Local
     <HardwareStrip hardware={hardware} />
     <section className="local-ai-section">
       <h3><Bot size={16} aria-hidden />本地对话模型（分层性能档位）</h3>
-      <p>只设置轻任务模型，可让本机处理记忆整理，保留当前对话模型。</p>
+      <p>试跑只发送一条固定测试消息，不读取聊天记录。确认后才切换，服务重启前可回退一次。</p>
+      <p>只切换轻任务模型，可让本机整理记忆，保留当前对话模型。</p>
+      {trialSlots.map(slot => {
+        const id = rollback?.[slot];
+        return id && <div key={slot} className="local-ai-actions">
+          <span>{labels[slot]} · {status.active_routing[`${slot}_model`]}</span>
+          <button type="button" className="button button-secondary" disabled={Boolean(actions.busy)}
+            aria-label={`${labels[slot]}模型回退上一配置`} onClick={() => actions.onAction(slot, { type: "rollback", slot, id })}>
+            {actions.busy === slot ? "回退中…" : "回退上一配置"}
+          </button>
+        </div>;
+      })}
       <div className="local-ai-grid">{llms.length ? llms.map(card) : <p>暂无可用的对话模型。</p>}</div>
     </section>
     <section className="local-ai-section">
@@ -225,7 +260,9 @@ export async function startModelDownload(
 }
 
 export function LocalAiPanel({ serviceConnected = true, onActivated }: { serviceConnected?: boolean; onActivated?: () => void }) {
-  const [status, setStatus] = useState<LocalAiStatusResponse>();
+  const [status, setStatus] = useState<LocalAiStatusResponse & { rollback?: Rollbacks }>();
+  const [trial, setTrial] = useState<TrialResult>();
+  const [pendingLabel, setPendingLabel] = useState<string>();
   // Keep progress separate from the job list so one update never restarts other timers.
   const [updates, setUpdates] = useState<Record<string, LocalInstallJob>>({});
   const [busy, setBusy] = useState<string>();
@@ -256,6 +293,8 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
 
   useEffect(() => {
     setStatus(undefined);
+    setTrial(undefined);
+    setPendingLabel(undefined);
     inFlight.current = false;
     setSetupModelId(undefined);
     setBusy(undefined);
@@ -277,13 +316,31 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
 
   async function run(modelId: string, action: ModelAction | "detect", voiceId?: string) {
     if (!serviceConnected || inFlight.current) return;
+    setTrial(undefined);
+    if (action === "cancel") return;
     inFlight.current = true;
     const current = session.current;
     setBusy(modelId);
     setError("");
     try {
       if (action === "detect") return await refresh(true);
-      if (action === "install") {
+      if (typeof action === "object") {
+        const { slot } = action;
+        if (action.type === "trial") {
+          setPendingLabel(`正在试跑${labels[slot]}模型，最多 15 秒…`);
+          const result = await localAiTrials.trial(modelId, slot);
+          if (current !== session.current) return;
+          if (result.model_id !== modelId || result.slot !== slot || (result.ok && !result.trial_id)) throw new Error();
+          setTrial(result);
+          return;
+        }
+        setPendingLabel("切换中…");
+        const success = action.type === "rollback"
+          ? (await localAiTrials.rollback(slot, action.id)).restored
+          : (await localAiTrials.confirm(modelId, slot, action.id)).activated;
+        if (!success) throw new Error();
+        if (current === session.current) onActivated?.();
+      } else if (action === "install") {
         if (!status) return;
         const job = await startModelDownload(modelId, status, result => {
           if (current !== session.current) return false;
@@ -306,10 +363,15 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
       }
       if (current === session.current) await refresh();
     } catch (issue) {
-      if (current === session.current) setError(describeIssue(issue));
+      if (current !== session.current) return;
+      if (typeof action === "object") {
+        setError(action.type === "rollback" ? "无法确认回退结果，请核对当前配置。" : "请检查服务和模型状态，重新试跑后再确认。");
+        await refresh();
+      } else setError(describeIssue(issue));
     } finally {
       if (current === session.current) {
         inFlight.current = false;
+        setPendingLabel(undefined);
         setBusy(undefined);
       }
     }
@@ -343,8 +405,10 @@ export function LocalAiPanel({ serviceConnected = true, onActivated }: { service
     </div>
     {!serviceConnected ? <p role="note">影伴服务尚未连接。请先在「影伴服务与鉴权」中连接服务。</p> : <>
       {(error || pollError) && <p className="local-ai-error" role="alert">{error || pollError}</p>}
-      {status ? <LocalAiCatalog status={{ ...status, jobs: status.jobs.map(job => updates[job.job_id] ?? job) }} busy={busy} setupModelId={setupModelId} onAction={run} />
+      {status ? <LocalAiCatalog status={{ ...status, jobs: status.jobs.map(job => updates[job.job_id] ?? job) }}
+        trial={trial} rollback={status.rollback} pendingLabel={pendingLabel} busy={busy} setupModelId={setupModelId} onAction={run} />
         : !error && <p role="status">正在读取硬件与本地模型…</p>}
+      <FilmKnowledge />
     </>}
   </section>;
 }

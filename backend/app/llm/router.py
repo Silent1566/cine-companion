@@ -1,15 +1,16 @@
-"""Persist provider slots and resolve memory/vision through chat when absent."""
+"""Persist independent slots and resolve explicitly confirmed chat associations."""
 
 import json
 import os
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from app.config import Settings
 from app.db.database import Database
+from app.llm.capabilities import ASSOCIATION_KEY, CAPABILITY_CATALOG, LINK_SLOTS, ModelAssociation, ModelTarget
 
 SLOTS = ("chat", "vision", "memory", "embedding", "tts", "stt", "tmdb", "douban")
 
@@ -51,17 +52,39 @@ class SlotConfig:
     model: str = ""
     api_key: str = field(default="", repr=False)
     options: dict = field(default_factory=dict)
+    association: ModelAssociation | None = None
 
     def __post_init__(self) -> None:
         if self.slot not in SLOTS:
             raise ValueError(f"Unknown provider slot: {self.slot}")
 
+    @property
+    def target(self) -> ModelTarget:
+        return ModelTarget(provider=self.provider, base_url=self.base_url, model=self.model)
+
+    def storage_options(self) -> dict:
+        # The gateway receives options verbatim. Keep routing data separate except on disk.
+        if ASSOCIATION_KEY in self.options:
+            raise ValueError("Reserved provider option")
+        if self.slot != "chat" or self.association is None:
+            return self.options
+        return {**self.options, ASSOCIATION_KEY: self.association.model_dump(exclude_none=True)}
+
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "SlotConfig":
+        options = json.loads(row["options_json"])
+        association = None
+        if row["slot"] == "chat" and ASSOCIATION_KEY in options:
+            try:
+                association = ModelAssociation.model_validate(options.pop(ASSOCIATION_KEY))
+                association.check(ModelTarget(provider=row["provider"], base_url=row["base_url"], model=row["model"]))
+            except ValueError:
+                # A malformed or stale grant must not restore even the legacy memory default.
+                association = ModelAssociation(slots=())
         return cls(
             slot=row["slot"], provider=row["provider"],
             base_url=row["base_url"] or "", model=row["model"] or "",
-            api_key=row["api_key_ref"] or "", options=json.loads(row["options_json"]),
+            api_key=row["api_key_ref"] or "", options=options, association=association,
         )
 
     def redacted(self) -> dict:
@@ -69,11 +92,18 @@ class SlotConfig:
         masked = "****" if key else ""
         if len(key) >= 4:
             masked += key[-4:]
-        return {
+        data = {
             "slot": self.slot, "provider": self.provider,
             "base_url": self.base_url, "model": self.model, "options": self.options,
             "api_key_masked": masked, "has_api_key": bool(key),
         }
+        if self.slot == "chat":
+            hints = CAPABILITY_CATALOG.get(self.model)
+            data["capabilities"] = hints or ["chat"]
+            data["capability_source"] = "known" if hints else "unknown"
+            if self.association is not None:
+                data["association"] = self.association.model_dump(mode="json", exclude_none=True)
+        return data
 
 
 class ModelRouter:
@@ -85,8 +115,15 @@ class ModelRouter:
         configured = self.get_configured_slot(slot)
         if configured is not None:
             return configured
-        if slot in ("memory", "vision"):
-            return self.get_slot("chat")
+        if slot in LINK_SLOTS:
+            chat = self.get_configured_slot("chat")
+            if chat is not None and chat.association is not None:
+                if slot in chat.association.slots:
+                    # Chat completion options are not valid embedding/audio parameters.
+                    return replace(chat, slot=slot, association=None, options={})
+            elif slot == "memory":
+                # Only pre-association configurations inherit the old memory default.
+                return chat or self.get_slot("chat")
         if slot == "chat":
             chat = self._chat_from_env()
             if chat is not None:
@@ -130,7 +167,7 @@ class ModelRouter:
                     model = excluded.model, api_key_ref = excluded.api_key_ref,
                     options_json = excluded.options_json, updated_at = CURRENT_TIMESTAMP
                 """,
-                (cfg.slot, cfg.provider, cfg.base_url, cfg.model, cfg.api_key, json.dumps(cfg.options)),
+                (cfg.slot, cfg.provider, cfg.base_url, cfg.model, cfg.api_key, json.dumps(cfg.storage_options())),
             )
         return cfg
 

@@ -56,9 +56,11 @@ async def hub(tmp_path, monkeypatch):
     monkeypatch.setattr(hardware, "_gpu", lambda: ("GPU", 8.0))
     monkeypatch.setattr(hardware.shutil, "which", lambda name: "ollama.exe")
     state = SimpleNamespace(db=db, routes=routes, tags=["qwen3.5:2b"], offline=False,
-                            pull=None, unsafe=None, requests=[])
+                            pull=None, unsafe=None, requests=[], probe_content="PRIVATE_PROBE_REPLY",
+                            probe_error=False, probe_requests=[], digest="synthetic-id", probe_model="qwen3.5:4b",
+                            wait_probe=None, probe_started=asyncio.Event())
 
-    def handle(request):
+    async def handle(request):
         state.requests.append(request)
         url = str(request.url)
         if url == "http://127.0.0.1:1234/v1/models":
@@ -66,7 +68,16 @@ async def hub(tmp_path, monkeypatch):
         if request.url.host == "127.0.0.1" and state.offline:
             raise httpx.ConnectError("not listening", request=request)
         if url == "http://127.0.0.1:11434/api/tags":
-            return httpx.Response(200, json={"models": [{"name": tag} for tag in state.tags]})
+            return httpx.Response(200, json={"models": [{"name": tag, "digest": state.digest} for tag in state.tags]})
+        if request.method == "POST" and url == "http://127.0.0.1:11434/v1/chat/completions":
+            state.probe_requests.append(request)
+            state.probe_started.set()
+            if state.wait_probe:
+                await state.wait_probe.wait()
+            if state.probe_error:
+                raise httpx.ConnectError("PRIVATE_PROVIDER_EXCEPTION", request=request)
+            return httpx.Response(200, json={"model": state.probe_model,
+                                             "choices": [{"message": {"content": state.probe_content}}]})
         if request.method == "POST" and url == "http://127.0.0.1:11434/api/pull":
             return httpx.Response(200, stream=state.pull)
         if request.method == "DELETE" and url == "http://127.0.0.1:11434/api/delete":
@@ -151,6 +162,224 @@ async def test_hybrid_activation_updates_only_requested_slots(hub):
     assert bad.status_code == 422 and hub.routes.get_slot("chat") == cloud
     assert (await hub.api.post("activate", json={"model_id": LLM})).json()["slots"] == ["chat"]
     assert hub.routes.get_slot("chat").base_url == "http://127.0.0.1:11434/v1"
+
+
+@pytest.mark.parametrize("failure", ["offline", "missing_tag", "provider_error", "empty_reply", "wrong_reply_tag"])
+async def test_local_model_trial_failures_never_change_a_configured_slot(hub, failure):
+    previous = SlotConfig("chat", "openai", "https://provider.invalid/v1", "private-model", "PRIVATE_API_KEY", {"keep": True})
+    hub.routes.upsert_slot(previous)
+    hub.tags.append("qwen3.5:4b")
+    if failure == "offline":
+        hub.offline = True
+    elif failure == "missing_tag":
+        hub.tags.remove("qwen3.5:4b")
+    elif failure == "provider_error":
+        hub.probe_error = True
+    elif failure == "wrong_reply_tag":
+        hub.probe_model = "qwen3.5:2b"
+    else:
+        hub.probe_content = "  "
+
+    response = await hub.api.post("trial", json={"model_id": LLM, "slot": "chat"})
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ok"] is False and "trial_id" not in result
+    assert 0 <= result["duration_ms"] <= 15000
+    assert result["reason"] == {
+        "offline": "ollama_unavailable", "missing_tag": "model_not_found",
+        "provider_error": "probe_failed", "empty_reply": "empty_response", "wrong_reply_tag": "model_changed",
+    }[failure]
+    assert hub.routes.get_configured_slot("chat") == previous
+    assert "PRIVATE" not in response.text
+    if failure in {"provider_error", "empty_reply"}:
+        payload = json.loads(hub.probe_requests[0].content)
+        assert payload["model"] == "qwen3.5:4b" and payload["stream"] is False
+        assert payload["messages"] == [{"role": "user", "content": "Reply with a short readiness token."}]
+        assert all(0 < value <= 15 for value in hub.probe_requests[0].extensions["timeout"].values())
+        assert "authorization" not in hub.probe_requests[0].headers
+    report = (await hub.api.get("diagnostics")).json()
+    assert "PRIVATE" not in str(report)
+    assert report["last_trial"] == result
+
+
+@pytest.mark.parametrize("change", ["tag", "digest", "slot", "model_id", "config", "runtime"])
+async def test_trial_confirmation_is_bound_to_model_runtime_and_slot(hub, change, monkeypatch):
+    previous = SlotConfig("chat", "openai", "https://provider.invalid/v1", "cloud-model", "cloud-secret")
+    hub.routes.upsert_slot(previous)
+    hub.tags.append("qwen3.5:4b")
+
+    trial = await hub.api.post("trial", json={"model_id": LLM, "slot": "chat"})
+
+    assert trial.status_code == 200 and trial.json()["ok"] is True
+    assert hub.routes.get_configured_slot("chat") == previous
+    assert "trial_id" in trial.json()
+    body = {"model_id": LLM, "slot": "chat", "trial_id": trial.json()["trial_id"]}
+    if change == "tag":
+        hub.tags.remove("qwen3.5:4b")
+    elif change == "digest":
+        hub.digest = "new-model"
+    elif change == "slot":
+        body["slot"] = "memory"
+    elif change == "model_id":
+        body["model_id"] = "qwen3.5-2b"
+    elif change == "runtime":
+        monkeypatch.setattr(hardware, "OLLAMA_BASE_URL", "http://127.0.0.1:11435")
+    else:
+        previous = hub.routes.upsert_slot(SlotConfig("chat", "openai", model="edited"))
+    confirm = await hub.api.post("confirm", json=body)
+
+    assert confirm.status_code == 422
+    assert hub.routes.get_configured_slot("chat") == previous
+    assert "cloud-secret" not in confirm.text
+    assert hub.routes.get_configured_slot("memory") is None
+
+
+async def test_successful_trial_confirmation_can_restore_the_exact_previous_config(hub):
+    previous = SlotConfig("chat", "openai", "https://provider.invalid/v1", "cloud-model", "cloud-secret", {"tenant": "test"})
+    hub.routes.upsert_slot(previous)
+    hub.tags.append("qwen3.5:4b")
+    trial = (await hub.api.post("trial", json={"model_id": LLM, "slot": "chat"})).json()
+
+    switched = await hub.api.post("confirm", json={
+        "model_id": LLM, "slot": "chat", "trial_id": trial["trial_id"],
+    })
+
+    assert switched.status_code == 200
+    assert switched.json() == {"activated": True, "model_id": LLM, "slots": ["chat"], "rollback_available": True}
+    assert hub.routes.get_configured_slot("chat") == SlotConfig(
+        "chat", "ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b", options={"local_model_id": LLM},
+    )
+    rollback = (await hub.api.get("status")).json()["rollback"]
+    assert list(rollback) == ["chat"]
+
+    restored = await hub.api.post("rollback", json={"slot": "chat", "rollback_id": rollback["chat"]})
+
+    assert restored.status_code == 200 and restored.json() == {"restored": True, "slot": "chat"}
+    assert hub.routes.get_configured_slot("chat") == previous
+    assert (await hub.api.get("status")).json()["rollback"] == {}
+    diagnostics = (await hub.api.get("diagnostics")).text
+    assert "PRIVATE_PROBE_REPLY" not in diagnostics
+    assert "cloud-secret" not in diagnostics
+
+
+async def test_trial_ticket_is_single_use_under_duplicate_confirm_requests(hub):
+    hub.tags.append("qwen3.5:4b")
+    trial = (await hub.api.post("trial", json={"model_id": LLM, "slot": "chat"})).json()
+    body = {"model_id": LLM, "slot": "chat", "trial_id": trial["trial_id"]}
+
+    first, second = await asyncio.gather(hub.api.post("confirm", json=body), hub.api.post("confirm", json=body))
+
+    assert sorted([first.status_code, second.status_code]) == [200, 422]
+    assert hub.routes.get_configured_slot("chat").model == "qwen3.5:4b"
+
+
+async def test_trial_memory_rollback_removes_only_binding_and_rejects_replays(hub):
+    cloud = hub.routes.upsert_slot(SlotConfig("chat", "openai", model="cloud", api_key="SECRET"))
+    hub.tags.append("qwen3.5:4b")
+    body = {"model_id": LLM, "slot": "memory"}
+    trial = (await hub.api.post("trial", json=body)).json()
+    assert hub.routes.get_configured_slot("memory") is None
+    assert (await hub.api.post("confirm", json={**body, "trial_id": trial["trial_id"]})).is_success
+    status = await hub.api.get("status")
+    undo = {"slot": "memory", "rollback_id": status.json()["rollback"]["memory"]}
+    assert status.headers["cache-control"] == "no-store"
+    assert (await hub.api.post("rollback", json={**undo, "rollback_id": "old"})).status_code == 422
+    assert hub.routes.get_slot("memory").model == "qwen3.5:4b"
+    assert (await hub.api.post("rollback", json=undo)).is_success
+    assert (await hub.api.post("rollback", json=undo)).status_code == 422
+    assert hub.routes.get_configured_slot("memory") is None
+    assert hub.routes.get_slot("memory") == hub.routes.get_slot("chat") == cloud
+
+
+async def test_trial_rollback_never_overwrites_later_settings_or_exports_receipts(hub):
+    hub.tags.append("qwen3.5:4b")
+    body = {"model_id": LLM, "slot": "chat"}
+    trial = (await hub.api.post("trial", json=body)).json()
+    assert (await hub.api.post("confirm", json={**body, "trial_id": trial["trial_id"]})).is_success
+    undo = (await hub.api.get("status")).json()["rollback"]["chat"]
+    report = (await hub.api.get("diagnostics")).text
+    for private in (undo, trial["trial_id"], "PRIVATE_PROBE_REPLY", "synthetic-id", "readiness token", "127.0.0.1"):
+        assert private not in report
+    edited = hub.routes.upsert_slot(SlotConfig("chat", "openai", model="new", api_key="SECRET"))
+    response = await hub.api.post("rollback", json={"slot": "chat", "rollback_id": undo})
+    assert response.status_code == 422 and "SECRET" not in response.text
+    assert hub.routes.get_slot("chat") == edited
+    assert (await hub.api.get("status")).json()["rollback"] == {}
+
+
+async def test_an_unsuccessful_retrial_revokes_the_old_confirmation(hub):
+    hub.tags.append("qwen3.5:4b")
+    body = {"model_id": LLM, "slot": "chat"}
+    ticket = (await hub.api.post("trial", json=body)).json()["trial_id"]
+    hub.probe_error = True
+    assert not (await hub.api.post("trial", json=body)).json()["ok"]
+    assert (await hub.api.post("confirm", json={**body, "trial_id": ticket})).status_code == 422
+    assert hub.routes.get_configured_slot("chat") is None
+
+
+async def test_trial_cannot_be_mistaken_for_legacy_activation_or_override_runtime(hub):
+    body = {"model_id": LLM, "slot": "chat"}
+    assert (await hub.api.post("activate", json={**body, "action": "trial"})).status_code == 422
+    for changes in ({"slot": "tts"}, {"model_id": TTS}, {"ollama_base_url": "http://other.invalid"}):
+        assert (await hub.api.post("trial", json={**body, **changes})).status_code == 422
+    assert hub.routes.get_configured_slot("chat") is None
+    assert not hub.requests
+
+
+async def test_trial_blocks_concurrent_probes_and_model_mutations(hub):
+    hub.tags.append("qwen3.5:4b")
+    body = {"model_id": LLM, "slot": "chat"}
+    hub.wait_probe = asyncio.Event()
+    task = asyncio.create_task(hub.api.post("trial", json=body))
+    try:
+        await asyncio.wait_for(hub.probe_started.wait(), 2)
+        assert (await hub.api.post("trial", json=body)).status_code == 422
+        assert (await hub.api.delete(f"models/{LLM}")).status_code == 422
+        assert (await hub.api.post("install", json={"model_id": LLM})).status_code == 422
+        assert (await hub.api.post("activate", json={"model_id": LLM})).status_code == 422
+    finally:
+        hub.wait_probe.set()
+        trial = await task
+    assert trial.json()["ok"] and len(hub.probe_requests) == 1
+    assert hub.routes.get_configured_slot("chat") is None
+
+
+async def test_trial_rollback_does_not_reactivate_a_removed_local_model(hub):
+    previous = {"model_id": "qwen3.5-2b", "slots": ["chat"]}
+    assert (await hub.api.post("activate", json=previous)).is_success
+    hub.tags.append("qwen3.5:4b")
+    body = {"model_id": LLM, "slot": "chat"}
+    ticket = (await hub.api.post("trial", json=body)).json()["trial_id"]
+    assert (await hub.api.post("confirm", json={**body, "trial_id": ticket})).is_success
+    undo = (await hub.api.get("status")).json()["rollback"]["chat"]
+    hub.tags.remove("qwen3.5:2b")
+    assert (await hub.api.post("rollback", json={"slot": "chat", "rollback_id": undo})).status_code == 422
+    assert hub.routes.get_slot("chat").model == "qwen3.5:4b"
+    hub.tags.append("qwen3.5:2b")
+    hub.digest = "replacement"
+    assert (await hub.api.post("rollback", json={"slot": "chat", "rollback_id": undo})).status_code == 422
+    assert hub.routes.get_slot("chat").model == "qwen3.5:4b"
+    hub.digest = "synthetic-id"
+    assert (await hub.api.post("rollback", json={"slot": "chat", "rollback_id": undo})).is_success
+    assert hub.routes.get_slot("chat").model == "qwen3.5:2b"
+
+
+async def test_trial_timeout_and_expiry_do_not_mutate_or_lock_the_slot(hub, monkeypatch):
+    from app.local_ai import trials
+
+    hub.tags.append("qwen3.5:4b")
+    body = {"model_id": LLM, "slot": "memory"}
+    hub.wait_probe = asyncio.Event()
+    with monkeypatch.context() as short:
+        short.setattr(trials, "PROBE_SECONDS", 0.05)
+        response = await asyncio.wait_for(hub.api.post("trial", json=body), 2)
+    assert response.json()["reason"] == "timeout" and "trial_id" not in response.json()
+    hub.wait_probe.set()
+    monkeypatch.setattr(trials, "TICKET_SECONDS", 0)
+    ticket = (await hub.api.post("trial", json=body)).json()["trial_id"]
+    assert (await hub.api.post("confirm", json={**body, "trial_id": ticket})).status_code == 422
+    assert hub.routes.get_configured_slot("memory") is None
 
 
 async def test_streamed_pull_reports_progress_persists_and_deletes(hub):

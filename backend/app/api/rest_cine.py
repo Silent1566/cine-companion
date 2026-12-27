@@ -32,6 +32,8 @@ class MediaStatusRequest(BaseModel):
     douban_id: str | None = None
     season: int | None = None
     episode: int | None = None
+    episode_label: str | None = None
+    episode_index: int | None = Field(default=None, ge=0)
     source_ref: SourceRef | None = None
     watch_status: Literal["none", "watchlist", "watching", "watched", "dropped"]
     external_ratings: dict | None = None

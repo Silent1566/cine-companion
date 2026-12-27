@@ -374,4 +374,63 @@ describe("screen capture and watch diary", () => {
     expect(renderRoom(room)).toContain("改写后的共同回忆。");
     expect(room.getSnapshot().savedDiaryIds).toContain("diary-1");
   });
+
+  it("can jump the shared-window clock within bounds and discard old vision feedback", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(frameDiff, "captureVideoKeyframe").mockReturnValue({
+      grid: new Uint8Array(64), frameHash: "seek", diffScore: 1, imageBase64: "ZmFrZQ==",
+    });
+    const room = createRoom();
+    const track = { stop: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia: vi.fn().mockResolvedValue({ getTracks: () => [track], getVideoTracks: () => [track] }) } });
+    room.updateSetup({ mode: "capture", captureProgress: "10:00" });
+    await room.startCapture();
+    await room.startSession();
+    const socket = FakeWebSocket.instances.at(-1)!;
+    socket.open();
+    room.attachVideo(localVideo());
+    room.captureFrame("user_ask");
+    const stale = room.getSnapshot().vision;
+    expect(stale?.status).toBe("waiting");
+    room.setCapturePlaying(false);
+    vi.advanceTimersByTime(2000);
+    expect(room.getSnapshot().positionMs).toBe(600_000);
+    room.seekCapture(-15_000);
+    expect(room.getSnapshot().positionMs).toBe(585_000);
+    expect(room.getSnapshot().vision).toBeNull();
+    expect(room.getSnapshot().suggestion).toBeNull();
+    socket.receive("watch.vision", { watch_session_id: "watch-1", position_ms: stale?.positionMs, status: "ready", duration_ms: 1 });
+    expect(room.getSnapshot().vision).toBeNull();
+    room.seekCapture(-600_000);
+    expect(room.getSnapshot().positionMs).toBe(0);
+    expect(room.getSnapshot().captureProgress).toBe("00:00");
+    const seek = socket.messages.filter(message => message.type === "watch.state").at(-1);
+    expect(seek?.payload).toMatchObject({ position_ms: 0, timeline_revision: expect.any(Number) });
+    room.updateSetup({ captureProgress: "0:60" });
+    room.alignCaptureProgress();
+    expect(room.getSnapshot().error).toBeTruthy();
+    expect(room.getSnapshot().positionMs).toBe(0);
+    room.updateSetup({ captureProgress: "10:00" });
+    room.alignCaptureProgress();
+    room.captureFrame("user_ask");
+    const feedback = { watch_session_id: "watch-1", position_ms: 600_000, status: "ready", duration_ms: 5, subtitle_source: "hard", has_description: true };
+    socket.receive("watch.vision", { ...feedback, timeline_revision: 0 });
+    expect(room.getSnapshot().vision?.status).toBe("waiting");
+    socket.receive("watch.vision", { ...feedback, timeline_revision: socket.messages.at(-1)?.payload.timeline_revision });
+    expect(renderRoom(room)).toContain("已读到硬字幕");
+    room.setCapturePlaying(true);
+    vi.advanceTimersByTime(1000);
+    expect(room.getSnapshot().positionMs).toBe(601_000);
+    expect(room.getSnapshot().durationWatchedMs).toBe(1000);
+  });
+
+  it("labels imported captions as authoritative and reports no-cue windows honestly", async () => {
+    const { room } = await startRoom();
+    room.attachVideo(localVideo());
+    room.syncPlayback(true);
+    expect(renderRoom(room)).toContain("导入字幕");
+    room.attachVideo(localVideo(700));
+    room.syncPlayback(true);
+    expect(renderRoom(room)).toContain("暂无字幕");
+  });
 });

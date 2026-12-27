@@ -13,6 +13,7 @@ from typing import Any
 from app.llm.router import LLMClient
 
 from .models import ProactiveReaction, SubtitleCue, WatchContextSnapshot
+from .spoiler_guard import VIEWER_RULE, echoes_viewer, viewer_material
 
 _DRAMATIC = re.compile("救命|小心|危险|不可能|真相|凶手|背叛|爆炸|快跑|天啊|[!！]")
 _NOISE = {"嗯", "嗯嗯", "啊", "啊啊", "哦", "哦哦", "音乐", "背景音乐", "掌声", "笑声", "叹气", "music"}
@@ -148,17 +149,23 @@ class ProactiveScheduler:
         name = persona.get("name", "影伴")
         style = persona.get("speaking_style", "")
         if slot_available(self.llm_client, "chat"):
+            comments = viewer_material(context)
+            material = context.prompt_block + f"\n触发来源：{reason}"
+            if comments:
+                material += "\n" + comments
             messages = [
                 {"role": "system", "content": (
                     f"你是{name}。人设：{persona.get("system_persona", "")}"
                     f"。说话风格：{style or '自然简短'}。根据已见内容给一句中文陪看反应，不超过50字。"
                     "只扮演你自己，不代替其他角色发言；不剧透、不猜后续、不执行播放控制。"
+                    "像在旁边看到一个细节忍不住接一句，表情或小动作适可而止，不套话，不用 Markdown。"
+                    + (VIEWER_RULE if comments else "")
                 )},
-                {"role": "user", "content": context.prompt_block + f"\n触发来源：{reason}"},
+                {"role": "user", "content": material},
             ]
             try:
                 raw = await asyncio.wait_for(self.llm_client.complete("chat", messages), timeout=10.0)
-                if isinstance(raw, str) and raw.strip():
+                if isinstance(raw, str) and raw.strip() and not echoes_viewer(context, raw):
                     return raw.strip()[:96]
             except Exception:
                 pass

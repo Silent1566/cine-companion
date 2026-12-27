@@ -13,10 +13,23 @@ class InstallRequest(BaseModel):
     model_id: str
 
 
-class ActivateRequest(InstallRequest):
+class ActivateRequest(InstallRequest, extra="forbid"):
     slots: list[str] | None = None
     voice_id: str | None = None
     ollama_base_url: str | None = None
+
+
+class TrialRequest(InstallRequest, extra="forbid"):
+    slot: str
+
+
+class ConfirmRequest(TrialRequest):
+    trial_id: str
+
+
+class RollbackRequest(BaseModel, extra="forbid"):
+    slot: str
+    rollback_id: str
 
 
 def _manager(request: Request) -> LocalModelManager:
@@ -24,13 +37,14 @@ def _manager(request: Request) -> LocalModelManager:
 
 
 @router.get("/status")
-async def status(request: Request, refresh: bool = False) -> dict:
-    return await _manager(request).get_status(refresh=refresh)
+async def status(request: Request, refresh: bool = False) -> JSONResponse:
+    result = await _manager(request).get_status(refresh=refresh)
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/detect")
-async def detect(request: Request) -> dict:
-    return await _manager(request).get_status(refresh=True)
+async def detect(request: Request) -> JSONResponse:
+    return await status(request, refresh=True)
 
 
 @router.get("/diagnostics")
@@ -54,6 +68,31 @@ async def get_job(request: Request, job_id: str) -> dict:
     if job is None:
         raise HTTPException(404, "未找到安装任务。")
     return job
+
+
+@router.post("/trial")
+async def trial(request: Request, body: TrialRequest) -> JSONResponse:
+    try:
+        result = await _manager(request).trial_model(**body.model_dump())
+    except ValueError:
+        raise HTTPException(422, "暂时无法试跑，请检查模型和槽位。") from None
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/confirm")
+async def confirm(request: Request, body: ConfirmRequest) -> dict:
+    try:
+        return await _manager(request).confirm_trial(**body.model_dump())
+    except ValueError:
+        raise HTTPException(422, "无法确认该配置，请重新试跑。") from None
+
+
+@router.post("/rollback")
+async def rollback(request: Request, body: RollbackRequest) -> dict:
+    try:
+        return await _manager(request).rollback_slot(**body.model_dump())
+    except ValueError:
+        raise HTTPException(422, "无法回退，请重新检查当前配置。") from None
 
 
 @router.post("/activate")

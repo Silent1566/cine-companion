@@ -122,6 +122,7 @@ class InstalledPlugin:
     installed_at: str = ""
     updated_at: str = ""
     load_error: str = ""
+    reviewed_digest: str = ""  # Host metadata only; never accepted from a package manifest.
 
     def redacted_settings(self) -> dict[str, Any]:
         secret_keys = {f.key for f in self.manifest.settings_schema if f.type == "secret"}

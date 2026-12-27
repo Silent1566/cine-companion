@@ -211,7 +211,11 @@ def test_invalid_frames_do_not_drop_connection(tmp_path: Path) -> None:
         ]:
             _send(ws, kind, "invalid", **payload)
             error = _receive_through(ws, "error")[-1]["payload"]
-            assert error.keys() == {"code", "message", "retryable"}
+            if kind == "chat.send":
+                assert error.keys() == {"code", "message", "retryable", "turn_id"}
+                assert error["turn_id"] == "invalid"
+            else:
+                assert error.keys() == {"code", "message", "retryable"}
             assert error["retryable"] is False
         _send(ws, "chat.send", "valid", text="你好")
         assert _receive_through(ws, "chat.done")[-1]["payload"]["turn_id"] == "valid"

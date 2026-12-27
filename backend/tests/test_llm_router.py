@@ -8,8 +8,9 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db.database import Database
+from app.llm.capabilities import ModelAssociation, ModelTarget
 from app.llm.openai_client import OpenAICompatClient
-from app.llm.router import ModelRouter, SlotConfig
+from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
 from app.main import create_app
 
 
@@ -75,11 +76,64 @@ def test_slot_updates_and_deletion_are_isolated(router: ModelRouter) -> None:
 @pytest.mark.parametrize("slot", ["memory", "vision"])
 def test_explicit_slot_overrides_chat_fallback(router: ModelRouter, slot: str) -> None:
     chat = router.upsert_slot(SlotConfig("chat", "ollama", "http://local/v1", "chat-1"))
-    assert router.get_slot(slot) == chat
+    if slot == "vision":
+        with pytest.raises(SlotNotConfigured, match="vision"):
+            router.get_slot(slot)
+    else:
+        assert router.get_slot(slot) == chat
     local = router.upsert_slot(SlotConfig(slot, "openai", "https://other.test/v1", "other"))
     assert router.get_slot(slot) == local
     with pytest.raises(ValueError, match="embedding"):
         router.get_slot("embedding")
+
+
+def test_chat_association_is_explicit_and_reuses_one_saved_config(router: ModelRouter) -> None:
+    chat = router.upsert_slot(SlotConfig(
+        "chat", "openai", "https://api.example.test/v1", "vision-model", "secret",
+        association=ModelAssociation(slots=("vision",), vision_consent=ModelTarget(
+            provider="openai", base_url="https://api.example.test/v1", model="vision-model",
+        )),
+    ))
+    vision = router.get_slot("vision")
+    assert vision.slot == "vision"
+    assert vision.provider == chat.provider and vision.base_url == chat.base_url
+    assert vision.model == chat.model and vision.api_key == chat.api_key
+    assert [row["slot"] for row in router.list_redacted()] == ["chat"]
+
+    router.upsert_slot(SlotConfig("chat", "openai", "https://api.example.test/v1", "text-only"))
+    with pytest.raises(SlotNotConfigured, match="vision"):
+        router.get_slot("vision")
+
+
+def test_explicit_vision_slot_still_overrides_chat_association(router: ModelRouter) -> None:
+    router.upsert_slot(SlotConfig(
+        "chat", "openai", "https://api.example.test/v1", "chat", "chat-key",
+        association=ModelAssociation(slots=("vision",), vision_consent=ModelTarget(
+            provider="openai", base_url="https://api.example.test/v1", model="chat",
+        )),
+    ))
+    local = router.upsert_slot(SlotConfig("vision", "ollama", "http://local/v1", "local-vision"))
+    assert router.get_slot("vision") == local
+
+
+def test_remote_vision_association_requires_current_endpoint_consent(router: ModelRouter) -> None:
+    router.upsert_slot(SlotConfig(
+        "chat", "openai", "https://new.example.test/v1", "vision", "secret",
+        association=ModelAssociation(slots=("vision",), vision_consent=ModelTarget(
+            provider="openai", base_url="https://old.example.test/v1", model="vision",
+        )),
+    ))
+    with pytest.raises(SlotNotConfigured, match="vision"):
+        router.get_slot("vision")
+
+
+def test_model_capabilities_report_known_and_unknown_models(router: ModelRouter) -> None:
+    router.upsert_slot(SlotConfig("chat", "ollama", "http://127.0.0.1:11434/v1", "qwen3.5:4b"))
+    known = router.list_redacted()[0]
+    assert "vision" in known["capabilities"] and known["capability_source"] == "known"
+    router.upsert_slot(SlotConfig("chat", "openai", "https://unknown.example/v1", "custom-model"))
+    unknown = router.list_redacted()[0]
+    assert unknown["capabilities"] == ["chat"] and unknown["capability_source"] == "unknown"
 
 
 def test_chat_uses_database_then_cine_then_openai_environment(
@@ -322,6 +376,135 @@ def test_provider_validation_is_redacted_and_does_not_partially_write(provider_a
         assert provider_api.get("/api/v1/config/providers").json() == {"slots": []}
 
 
+PROVIDERS = "/api/v1/config/providers"
+TARGET = {"provider": "openai", "base_url": "https://gateway.test/v1", "model": "custom-multi"}
+
+
+def test_catalog_is_offline_exact_and_does_not_change_routes(provider_api: TestClient) -> None:
+    catalog = provider_api.get(PROVIDERS + "?include_catalog=true").json()["capability_catalog"]
+    assert {"chat", "tools", "thinking", "vision"} <= set(catalog["qwen3.5:4b"])
+    assert "vision" in catalog["gpt-4o-mini"]
+    assert "custom-multi" not in catalog
+    assert provider_api.get(PROVIDERS).json() == {"slots": []}
+
+
+@pytest.mark.parametrize("association", [
+    {"slots": ["vision"]},
+    {"slots": ["vision"], "vision_consent": {**TARGET, "base_url": "https://gateway.test/v2"}},
+    {"slots": ["vision"], "vision_consent": {**TARGET, "model": "other"}},
+    {"slots": ["vision"], "vision_consent": {**TARGET, "provider": "another"}},
+    {"slots": [], "vision_consent": TARGET},
+    {"slots": ["tools"]}, {"slots": ["tmdb"]}, {"slots": ["douban"]}, {"slots": ["chat"]},
+])
+def test_invalid_association_rejects_whole_batch(provider_api: TestClient, association) -> None:
+    response = provider_api.put(PROVIDERS, json={"slots": [
+        {"slot": "memory", "provider": "ollama"},
+        {"slot": "chat", **TARGET, "api_key": "never-echo-this", "association": association},
+    ]})
+    assert response.status_code == 422 and "never-echo-this" not in response.text
+    assert provider_api.get(PROVIDERS).json()["slots"] == []
+
+
+@pytest.mark.parametrize("change", [
+    {"base_url": "https://gateway.test/different/v1"}, {"model": "other"}, {"provider": "custom"},
+])
+def test_authorization_is_target_bound_even_for_partial_updates(provider_api: TestClient, change) -> None:
+    router = provider_api.app.state.model_router
+    association = {"slots": ["vision", "embedding"], "vision_consent": TARGET}
+    original = {"slot": "chat", **TARGET, "base_url": "https://GATEWAY.test:443/v1/chat/completions/",
+                "association": association, "options": {"temperature": 0.3}}
+    response = provider_api.put(PROVIDERS, json=original)
+    assert response.status_code == 200
+    saved, = response.json()["slots"]
+    assert saved["options"] == original["options"] and saved["association"] == association
+    assert provider_api.get(PROVIDERS).json()["slots"] == [saved]
+    assert router.is_configured("vision") and not router.is_configured("memory")
+    assert provider_api.put(PROVIDERS, json={"slot": "chat", "options": {"temperature": 0.4}}).is_success
+    assert router.is_configured("vision")
+    assert provider_api.put(PROVIDERS, json={"slot": "chat", **change}).is_success
+    assert not any(router.is_configured(slot) for slot in ("vision", "embedding", "memory"))
+    assert provider_api.put(PROVIDERS, json={"slot": "chat", **TARGET}).is_success
+    assert not router.is_configured("vision")
+    assert provider_api.put(PROVIDERS, json={"slot": "chat", "association": {"slots": ["vision"]}}).status_code == 422
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:11434", "http://[::1]:8080", "http://localhost:8000"])
+def test_local_vision_still_needs_opt_in_and_supports_revocation(provider_api: TestClient, url: str) -> None:
+    router = provider_api.app.state.model_router
+    chat = {"slot": "chat", "provider": "ollama", "base_url": url, "model": "qwen3.5:4b"}
+    assert provider_api.put(PROVIDERS, json=chat).is_success
+    assert not router.is_configured("vision")
+    assert provider_api.put(PROVIDERS, json={**chat, "association": {"slots": ["vision"]}}).is_success
+    assert router.get_slot("vision").model == chat["model"]
+    assert provider_api.put(PROVIDERS, json={**chat, "association": {"slots": []}}).is_success
+    assert not router.is_configured("vision")
+
+
+def test_links_must_use_the_chat_contract(provider_api: TestClient) -> None:
+    grant = {"slots": ["vision"], "vision_consent": TARGET}
+    for fields in (
+        {"slot": "chat", "options": {"_cine_association": grant}},
+        {"slot": "vision", "association": grant},
+        {"slot": "chat", "provider": "ollama", "association": {"slots": ["stt"]}},
+    ):
+        assert provider_api.put(PROVIDERS, json={**TARGET, **fields}).status_code == 422
+    assert provider_api.get(PROVIDERS).json()["slots"] == []
+
+
+async def test_associated_requests_use_one_key_and_no_routing_metadata(provider_api: TestClient) -> None:
+    from app.voice.providers import VoiceService
+    from app.watch.vision import read_frame
+
+    calls = []
+
+    def respond(request: httpx.Request):
+        calls.append(request.url.path)
+        assert request.headers["authorization"] == "Bearer test-key-not-returned"
+        assert b"association" not in request.content and b"vision_consent" not in request.content
+        if request.url.path.endswith("/transcriptions"):
+            assert b"custom-multi" in request.content
+            return httpx.Response(200, json={"text": "speech"})
+        body = json.loads(request.content)
+        assert body["model"] == TARGET["model"]
+        if request.url.path.endswith("/speech"):
+            return httpx.Response(200, content=b"audio")
+        if request.url.path.endswith("/embeddings"):
+            assert set(body) == {"model", "input"}
+            return httpx.Response(200, json={"data": [{"embedding": [0.5]}]})
+        is_vision = len(calls) == 1
+        assert (b"image_url" in request.content) == is_vision
+        text = json.dumps({"visual_description": "蓝色小船"}) if is_vision else "text"
+        return httpx.Response(200, json={"choices": [{"message": {"content": text}}]})
+
+    router = provider_api.app.state.model_router
+    chat = {"slot": "chat", **TARGET, "api_key": "test-key-not-returned", "options": {"temperature": 0.5}}
+    assert provider_api.put(PROVIDERS, json=chat).is_success
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        llm = OpenAICompatClient(router, http_client=client)
+        voice = VoiceService(router, http_client=client)
+        assert (await read_frame(llm, "ZmFrZQ==", read_subtitle=False)).status == "unavailable"
+        slots = ["vision", "memory", "embedding", "tts", "stt"]
+        response = provider_api.put(PROVIDERS, json={"slot": "chat", "association": {
+            "slots": slots, "vision_consent": TARGET,
+        }})
+        assert response.is_success and chat["api_key"] not in response.text
+        assert [cfg["slot"] for cfg in response.json()["slots"]] == ["chat"]
+        assert all(router.get_configured_slot(slot) is None for slot in slots)
+        assert all(router.get_slot(slot).slot == slot for slot in slots)
+        assert provider_api.get("/api/v1/health").json()["capabilities"]["vision_configured"]
+        assert not calls
+        assert (await read_frame(llm, "ZmFrZQ==", read_subtitle=False)).description == "蓝色小船"
+        assert await llm.complete("chat", [{"role": "user", "content": "hello"}]) == "text"
+        assert await llm.embed("query") == [0.5]
+        assert (await voice.synthesize("hello", "alloy"))[0] == b"audio"
+        assert await voice.transcribe(b"audio") == "speech"
+        assert provider_api.put(PROVIDERS, json={"slot": "chat", "association": {"slots": []}}).is_success
+        assert (await read_frame(llm, "ZmFrZQ==", read_subtitle=False)).status == "unavailable"
+        assert not any(router.is_configured(slot) for slot in slots)
+        assert calls == ["/v1/chat/completions", "/v1/chat/completions", "/v1/embeddings",
+                         "/v1/audio/speech", "/v1/audio/transcriptions"]
+
+
 def test_health_capabilities_track_saved_and_fallback_slots(provider_api: TestClient) -> None:
     app = provider_api.app
     assert isinstance(app.state.model_router, ModelRouter)
@@ -339,7 +522,7 @@ def test_health_capabilities_track_saved_and_fallback_slots(provider_api: TestCl
     caps = health.json()["capabilities"]
     assert caps["chat_configured"] is True
     assert caps["memory_configured"] is True
-    assert caps["vision_configured"] is True
+    assert caps["vision_configured"] is False
     assert caps["embedding_configured"] is False
 
 

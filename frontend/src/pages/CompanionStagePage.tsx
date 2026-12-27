@@ -59,6 +59,19 @@ const emptyDraft: PersonaDraft = {
 };
 const makeId = (): string => typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
+export async function resolveSpeechCapturePlan(signal: AbortSignal): Promise<"browser" | "backend-default" | "backend-wav" | null> {
+  try {
+    const status = await api.getLocalAiStatus(false, signal);
+    const provider = status?.active_routing?.stt_provider;
+    if (signal.aborted || typeof provider !== "string") return null;
+    if (provider === "local_sherpa") return "backend-wav";
+    return SpeechInput.isSpeechRecognitionAvailable() ? "browser" : "backend-default";
+  } catch {
+    // Browser recognition may send audio off device. Never guess when routing is unavailable.
+    return null;
+  }
+}
+
 export function CompanionStagePage() {
   const baseUrl = useAppStore(state => state.baseUrl); const token = useAppStore(state => state.token);
   const personas = useAppStore(state => state.personas); const activePersonaId = useAppStore(state => state.activePersonaId);
@@ -82,6 +95,8 @@ export function CompanionStagePage() {
   const [speechNotice, setSpeechNotice] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null); const audioRef = useRef<AudioPlayer | null>(null);
   const speechRef = useRef<SpeechInput | null>(null); const activeTurnRef = useRef<string | null>(null);
+  const pendingSpeechRef = useRef<AbortController | null>(null);
+  const [checkingSpeech, setCheckingSpeech] = useState(false);
   const ignoredTurnsRef = useRef<Set<string>>(new Set());
   const listeningRef = useRef(false); const recordingRef = useRef(false); const vadRef = useRef<VadMonitor | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -120,9 +135,24 @@ export function CompanionStagePage() {
     let alive = true;
     void api.get<Persona[]>("/api/v1/personas").then(items => { if (alive) setPersonas(items); }).catch(error => { if (alive) setBanner(error instanceof Error ? error.message : "角色列表暂不可用"); });
     void api.get<{ avatars: AvatarAsset[] }>("/api/v1/avatars").then(result => { if (alive) setAssets(result.avatars ?? []); }).catch(() => undefined);
-    speechRef.current = new SpeechInput();
-    return () => { alive = false; speechRef.current?.cancelRecording(); speechRef.current?.stop(); };
+    return () => { alive = false; };
   }, [baseUrl, token, setPersonas, setBanner]);
+
+  useEffect(() => {
+    const speech = new SpeechInput();
+    speechRef.current = speech;
+    changeListening(false);
+    changeRecording(false);
+    setCheckingSpeech(false);
+    setSpeechNotice(null);
+    return () => {
+      pendingSpeechRef.current?.abort();
+      pendingSpeechRef.current = null;
+      speechRef.current = null;
+      speech.cancelRecording();
+      speech.stop();
+    };
+  }, [baseUrl, token, activePersonaId]);
 
   useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages, toolCalls, pendingTurn]);
 
@@ -254,24 +284,65 @@ export function CompanionStagePage() {
     state.clearPendingTurn();
   }
 
-  function beginVoiceCapture(): void {
-    const speech = speechRef.current ?? new SpeechInput(); speechRef.current = speech;
-    if (listeningRef.current || recordingRef.current) return;
-    if (SpeechInput.isSpeechRecognitionAvailable()) {
-      const started = speech.start(text => { setDraft(text); changeListening(false); }, message => { setSpeechNotice(message); changeListening(false); });
-      changeListening(started);
-      setSpeechNotice(started ? "正在聆听，说完后会自动填入输入框。" : "浏览器语音识别不可用，可使用录音转写。");
+  async function beginVoiceCapture(): Promise<void> {
+    const speech = speechRef.current;
+    if (!speech || pendingSpeechRef.current || listeningRef.current || recordingRef.current) return;
+    const request = new AbortController();
+    pendingSpeechRef.current = request;
+    setCheckingSpeech(true);
+    setSpeechNotice("正在确认听写方式，再按一次可取消。");
+    const timer = window.setTimeout(() => request.abort(), 8000);
+    const plan = await resolveSpeechCapturePlan(request.signal);
+    window.clearTimeout(timer);
+    if (pendingSpeechRef.current !== request || speechRef.current !== speech) return;
+    pendingSpeechRef.current = null;
+    setCheckingSpeech(false);
+    if (!plan || request.signal.aborted) {
+      setSpeechNotice("无法确认听写方式，未启动录音。请检查影伴连接后重试。");
       return;
     }
-    changeRecording(true); setSpeechNotice("正在录音，再按一次结束并转写。");
-    void speech.recordWithBackend((blob, filename) => api.transcribeAudio(blob, filename)).then(result => { setDraft(result); setSpeechNotice(result ? "识别完成，可编辑后发送。" : "没有识别到清晰语音。"); }).catch(error => setSpeechNotice(error instanceof Error ? error.message : "录音转写失败")).finally(() => changeRecording(false));
+    if (plan === "browser") {
+      const started = speech.start(text => {
+        if (speechRef.current !== speech) return;
+        setDraft(text); changeListening(false);
+      }, message => {
+        if (speechRef.current !== speech) return;
+        setSpeechNotice(message); changeListening(false);
+      });
+      changeListening(started);
+      setSpeechNotice(started ? "正在聆听，说完后会自动填入输入框。" : "浏览器语音识别不可用，请检查浏览器权限。");
+      return;
+    }
+    changeRecording(true);
+    setSpeechNotice("正在录音，再按一次结束并转写。");
+    try {
+      const result = await speech.recordWithBackend((blob, filename) => {
+        if (speechRef.current !== speech) throw new Error("录音已取消");
+        return api.transcribeAudio(blob, filename);
+      }, plan === "backend-wav" ? "wav" : "webm");
+      if (speechRef.current !== speech) return;
+      if (result) setDraft(result);
+      setSpeechNotice(result ? "识别完成，可编辑后发送。" : "没有识别到清晰语音。");
+    } catch {
+      if (speechRef.current === speech) setSpeechNotice("录音转写失败，请检查麦克风和听写设置。");
+    } finally {
+      if (speechRef.current === speech) changeRecording(false);
+    }
   }
 
   function toggleMic(): void {
-    const speech = speechRef.current ?? new SpeechInput(); speechRef.current = speech;
+    if (pendingSpeechRef.current) {
+      pendingSpeechRef.current.abort();
+      pendingSpeechRef.current = null;
+      setCheckingSpeech(false);
+      setSpeechNotice("已取消听写。");
+      return;
+    }
+    const speech = speechRef.current;
+    if (!speech) return;
     if (listeningRef.current) { speech.stop(); changeListening(false); return; }
     if (recordingRef.current) { speech.stopRecording(); return; }
-    beginVoiceCapture();
+    void beginVoiceCapture();
   }
 
   function toggleVad(): void {
@@ -389,7 +460,7 @@ export function CompanionStagePage() {
           <div ref={messagesEndRef} />
         </div>
         {speechNotice && <div className="speech-notice" role="status">{speechNotice}</div>}
-        <form className="chat-composer" onSubmit={sendMessage}><textarea value={draft} onChange={event => setDraft(event.target.value)} placeholder="写一句，或按住麦克风说出来…" aria-label="输入消息" rows={2} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendMessage(); } }} /><div className="composer-actions"><div><button type="button" className={listening || recording ? "icon-button mic-active" : "icon-button"} onClick={toggleMic} aria-label={listening || recording ? "停止录音" : "开始语音输入"}>{listening || recording ? <MicOff size={17} /> : <Mic size={17} />}</button><button type="button" className="icon-button interrupt-button" onClick={interrupt} disabled={!connected} aria-label="打断语音"><Square size={14} /></button><button type="button" role="switch" aria-checked={vadEnabled} aria-label={vadEnabled ? "关闭实时打断（VAD 通话）" : "开启实时打断（VAD 通话）"} className={vadEnabled ? "vad-toggle is-on" : "vad-toggle"} onClick={toggleVad} disabled={!connected} title={vadEnabled ? "VAD 通话已开启：说话会自动打断影伴" : "实时打断：检测到你的声音时自动打断影伴并开始语音输入"}><AudioLines size={14} aria-hidden="true" /><span>{vadEnabled ? "VAD 通话" : "实时打断"}</span></button><span className="composer-hint">Enter 发送 · Shift+Enter 换行</span></div><button className="button button-primary send-button" disabled={!draft.trim() || !connected}><Send size={15} />发送</button></div></form>
+        <form className="chat-composer" onSubmit={sendMessage}><textarea value={draft} onChange={event => setDraft(event.target.value)} placeholder="写一句，或按住麦克风说出来…" aria-label="输入消息" rows={2} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); sendMessage(); } }} /><div className="composer-actions"><div><button type="button" className={listening || recording ? "icon-button mic-active" : "icon-button"} onClick={toggleMic} aria-label={checkingSpeech ? "取消听写" : listening || recording ? "停止录音" : "开始语音输入"}>{listening || recording ? <MicOff size={17} /> : <Mic size={17} />}</button><button type="button" className="icon-button interrupt-button" onClick={interrupt} disabled={!connected} aria-label="打断语音"><Square size={14} /></button><button type="button" role="switch" aria-checked={vadEnabled} aria-label={vadEnabled ? "关闭实时打断（VAD 通话）" : "开启实时打断（VAD 通话）"} className={vadEnabled ? "vad-toggle is-on" : "vad-toggle"} onClick={toggleVad} disabled={!connected} title={vadEnabled ? "VAD 通话已开启：说话会自动打断影伴" : "实时打断：检测到你的声音时自动打断影伴并开始语音输入"}><AudioLines size={14} aria-hidden="true" /><span>{vadEnabled ? "VAD 通话" : "实时打断"}</span></button><span className="composer-hint">Enter 发送 · Shift+Enter 换行</span></div><button className="button button-primary send-button" disabled={!draft.trim() || !connected}><Send size={15} />发送</button></div></form>
       </section>
     </div>
   </div>;

@@ -50,7 +50,7 @@ def archive(files):
 
 async def test_catalog_and_trivia_lifecycle(manager, db, tmp_path):
     catalog = {item["id"]: item for item in manager.list_catalog()}
-    assert set(catalog) == {"cinema-trivia", "director-persona-pack", "bangumi-acg-source"}
+    assert set(catalog) == {"cinema-trivia", "director-persona-pack", "bangumi-acg-source", "windows-sapi-voice"}
     assert all(item["official"] and not item["installed"] for item in catalog.values())
     assert catalog["cinema-trivia"]["contribution_kinds"] == ["tools", "watch_hooks"]
     assert not manager.list_installed()
@@ -107,7 +107,8 @@ def test_upload_settings_redaction_and_preservation(client, manager, tmp_path):
     path = "/api/v1/plugins"
     schema = [{"key": "credential", "type": "secret"}, {"key": "count", "type": "number", "default": 3}]
     data = archive({"release/manifest.json": manifest(settings_schema=schema), "release/plugin.py": ""})
-    uploaded = client.post(f"{path}/upload", files={"file": ("release.zip", data)})
+    assert client.post(f"{path}/upload", files={"file": ("release.zip", data)}).status_code == 422
+    uploaded = client.post(f"{path}/upload?trusted=true", files={"file": ("release.zip", data)})
     assert uploaded.status_code == 200 and uploaded.json()["source_type"] == "zip_upload"
     assert uploaded.json()["settings"]["count"] == 3
     target = tmp_path / "plugins" / "fixture"
@@ -243,7 +244,7 @@ async def test_bangumi_lookup_uses_timeout_header_and_sanitizes_network_errors(m
 
 def test_rest_catalog_install_and_runtime_counts(client):
     path = "/api/v1/plugins"
-    assert len(client.get(f"{path}/catalog").json()["catalog"]) == 3
+    assert len(client.get(f"{path}/catalog").json()["catalog"]) == 4
     assert client.post(f"{path}/install", json={}).status_code == 422
     response = client.post(f"{path}/install", json={"catalog_id": "cinema-trivia", "enable": False})
     assert not response.json()["enabled"]
@@ -257,3 +258,74 @@ def test_rest_catalog_install_and_runtime_counts(client):
     assert state["tool_count"] == state["hook_count"] == 0
     assert client.delete(f"{path}/unknown").status_code == 404
     assert client.post(f"{path}/upload", files={"file": ("bad.zip", b"bad")}).status_code in {400, 422}
+
+
+def test_community_review_binds_package_and_version_before_execution(client, tmp_path, manager):
+    api = "/api/v1/plugins"
+    package = tmp_path / "community-plugins" / "fixture"
+    package.mkdir(parents=True)
+    marker = tmp_path / "ran"
+    code = f"from pathlib import Path\nPath({str(marker)!r}).touch()"
+    (package / "plugin.py").write_text(code)
+    manifest_file = package / "manifest.json"
+
+    def entry():
+        return next(i for i in client.get(f"{api}/catalog").json()["catalog"] if i["id"] == "fixture")
+
+    manifest_file.write_text(manifest(api_version="2"))
+    assert not entry()["compatible"]
+    assert client.post(f"{api}/install", json={"local_dir": str(package), "trusted": True}).status_code == 422
+    manifest_file.write_text(manifest())
+    item = entry()
+    assert item["compatible"] and not item["official"]
+    assert not marker.exists() and not manager.list_installed()
+    body = {"catalog_id": "fixture", "digest": item["digest"]}
+    assert client.post(f"{api}/install", json=body).status_code == 422
+    assert client.post(f"{api}/install", json={"local_dir": str(package)}).status_code == 422
+    body["trusted"] = True
+    (package / "plugin.py").write_text(code + "\n# changed")
+    assert client.post(f"{api}/install", json=body).status_code == 422
+    assert not marker.exists() and not manager.list_installed()
+    body["digest"] = entry()["digest"]
+    assert client.post(f"{api}/install", json=body).status_code == 200
+    assert marker.exists()
+    manifest_file.write_text(manifest(version="2"))
+    assert entry()["update_available"]
+    body["digest"] = entry()["digest"]
+    assert client.post(f"{api}/fixture/update", json=body).json()["version"] == "2"
+    assert not entry()["update_available"]
+    assert client.post(f"{api}/fixture/update", json=body).status_code == 422
+    assert client.delete(f"{api}/fixture").status_code == 200
+    assert package.exists() and not (tmp_path / "plugins" / "fixture").exists()
+
+
+def test_reviewed_package_cannot_change_silently_before_enable_or_restart(manager, db, tmp_path):
+    plugin = manager.install_from_zip(archive({
+        "manifest.json": manifest(tools=[{"name": "say"}]),
+        "plugin.py": "def say(payload, ctx): return 1",
+    }), enable=False)
+    marker = tmp_path / "ran"
+    changed = Path(plugin.install_dir) / "plugin.py"
+    changed.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\ndef say(payload, ctx): return 2")
+    assert manager.set_enabled(plugin.id, True).load_error
+    assert not PluginManager(db, tmp_path).list_tool_specs()
+    assert not marker.exists()
+
+
+def test_disabled_upgrade_rejects_invalid_python_without_executing_release(manager, tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    meta = source / "manifest.json"
+    meta.write_text(manifest())
+    (source / "plugin.py").write_text("pass")
+    plugin = manager.install_from_dir(source, enable=False)
+    meta.write_text(manifest(version="2"))
+    (source / "plugin.py").write_text("def invalid(")
+    with pytest.raises(ValueError, match="加载失败"):
+        manager.update_from_dir(plugin.id, source)
+    manager.reload()
+    assert manager.list_installed()[0].version == "1"
+    marker = tmp_path / "ran"
+    (source / "plugin.py").write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()")
+    assert not manager.update_from_dir(plugin.id, source).enabled
+    assert not marker.exists()

@@ -15,7 +15,8 @@ import {
   isEmbedAvatarPath,
   parseEmbedConfig,
 } from "./EmbedAvatarPage";
-import { CompanionStagePage } from "./CompanionStagePage";
+import { SpeechInput } from "../voice/SpeechInput";
+import { CompanionStagePage, resolveSpeechCapturePlan } from "./CompanionStagePage";
 
 const initialStore = useAppStore.getState();
 const ying: Persona = {
@@ -59,6 +60,47 @@ afterEach(() => {
   configureClient("", "");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("voice capture follows the active STT provider", () => {
+  const respond = (payload: unknown) => vi.stubGlobal("fetch", vi.fn(async () => Response.json(payload)));
+
+  it("routes local Sherpa to WAV without consulting browser speech", async () => {
+    respond({ active_routing: { stt_provider: "local_sherpa" } });
+    const browser = vi.spyOn(SpeechInput, "isSpeechRecognitionAvailable").mockReturnValue(true);
+    await expect(resolveSpeechCapturePlan(new AbortController().signal)).resolves.toBe("backend-wav");
+    expect(browser).not.toHaveBeenCalled();
+  });
+
+  it("preserves Web Speech and the WebM fallback for confirmed non-local settings", async () => {
+    respond({ active_routing: { stt_provider: "" } });
+    const browser = vi.spyOn(SpeechInput, "isSpeechRecognitionAvailable").mockReturnValue(true);
+    await expect(resolveSpeechCapturePlan(new AbortController().signal)).resolves.toBe("browser");
+    respond({ active_routing: { stt_provider: "cloud" } });
+    browser.mockReturnValue(false);
+    await expect(resolveSpeechCapturePlan(new AbortController().signal)).resolves.toBe("backend-default");
+  });
+
+  it("never enables speech when routing is missing or unreadable", async () => {
+    const browser = vi.spyOn(SpeechInput, "isSpeechRecognitionAvailable").mockReturnValue(true);
+    respond({ active_routing: {} });
+    await expect(resolveSpeechCapturePlan(new AbortController().signal)).resolves.toBeNull();
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("offline"); }));
+    await expect(resolveSpeechCapturePlan(new AbortController().signal)).resolves.toBeNull();
+    expect(browser).not.toHaveBeenCalled();
+  });
+
+  it("ignores a late status after a cancellation even if the transport ignores abort", async () => {
+    const browser = vi.spyOn(SpeechInput, "isSpeechRecognitionAvailable").mockReturnValue(true);
+    const request = new AbortController();
+    const fetchStatus = vi.fn(async (_path: string, _init?: RequestInit) => Response.json({ active_routing: { stt_provider: "" } }));
+    vi.stubGlobal("fetch", fetchStatus);
+    const plan = resolveSpeechCapturePlan(request.signal);
+    request.abort();
+    await expect(plan).resolves.toBeNull();
+    expect(fetchStatus.mock.calls[0][1]?.signal).toBe(request.signal);
+    expect(browser).not.toHaveBeenCalled();
+  });
 });
 
 describe("CompanionStage optimistic thinking and turn reconciliation", () => {

@@ -19,6 +19,8 @@ class MediaRef(BaseModel):
     douban_id: str | None = None
     season: int | None = None
     episode: int | None = None
+    episode_label: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    episode_index: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
     source_ref: SourceRef | None = None
 
 

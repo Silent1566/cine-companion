@@ -16,6 +16,7 @@ import edge_tts
 import httpx
 
 from app.llm.router import ModelRouter, SlotConfig, SlotNotConfigured
+from app.plugins.manager import PluginManager
 from collections.abc import AsyncIterator
 from app.voice.base import STTProvider, TTSProvider, split_sentences
 
@@ -197,7 +198,9 @@ class CustomHttpTTSProvider(_HttpProvider):
 class VoiceService:
     def __init__(self, router: ModelRouter, tts_override: TTSProvider | None = None,
                  stt_override: STTProvider | None = None,
-                 http_client: httpx.AsyncClient | None = None) -> None:
+                 http_client: httpx.AsyncClient | None = None,
+                 plugin_manager: PluginManager | None = None) -> None:
+        self.plugin_manager = plugin_manager
         self.router = router
         self.tts_override = tts_override
         self.stt_override = stt_override
@@ -205,7 +208,7 @@ class VoiceService:
 
     def _config(self, slot: str) -> SlotConfig | None:
         try:
-            return self.router.get_configured_slot(slot)
+            return self.router.get_slot(slot)
         except SlotNotConfigured:
             return None
 
@@ -252,6 +255,12 @@ class VoiceService:
     async def synthesize(self, text: str, voice: str = "zh-CN-XiaoxiaoNeural") -> tuple[bytes, str]:
         if not text.strip():
             raise ValueError("text must not be empty")
+        if voice.startswith("plugin:"):
+            if self.plugin_manager is not None:
+                result = await self.plugin_manager.synthesize_voice(voice, text)
+                if result is not None:
+                    return result
+            voice = "zh-CN-XiaoxiaoNeural"
         provider = self.tts_override or self._make_tts()
         return await provider.synthesize(text, voice)
 
@@ -263,9 +272,8 @@ class VoiceService:
             raise ValueError("text must not be empty")
         ready, tail = split_sentences(text)
         sentences = [*ready, *([tail.strip()] if tail.strip() else [])]
-        provider = self.tts_override or self._make_tts()
         for seq, sentence in enumerate(sentences):
-            audio_bytes, fmt = await provider.synthesize(sentence, voice)
+            audio_bytes, fmt = await self.synthesize(sentence, voice)
             yield seq, sentence, audio_bytes, fmt
 
     async def transcribe(self, audio_bytes: bytes, filename: str = "audio.webm",

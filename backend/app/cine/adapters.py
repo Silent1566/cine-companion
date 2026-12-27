@@ -9,11 +9,14 @@ import math
 import os
 import re
 from contextlib import AbstractAsyncContextManager, closing, nullcontext
+from time import monotonic
 from typing import Any, Protocol
 from urllib.parse import quote
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
+from app.cine.film_types import Name
 from app.db.database import Database
 from app.llm.router import ModelRouter
 from app.schemas.common import MediaRef
@@ -21,6 +24,7 @@ from app.schemas.common import MediaRef
 logger = logging.getLogger(__name__)
 _DOUBAN_URL = "https://movie.douban.com/j/subject_suggest"
 _MEDIA_TYPES = {"movie", "tv"}
+_NAME = TypeAdapter(Name)
 
 
 class MediaSearchAdapter(Protocol):
@@ -39,6 +43,63 @@ class TmdbAdapter(_HttpAdapter):
     def __init__(self, router: ModelRouter, http_client: httpx.AsyncClient | None = None) -> None:
         super().__init__(http_client)
         self.router = router
+        self._credits: dict[tuple, tuple[float, dict]] = {}
+
+    async def credits(self, kind: str, media_id: int, cfg) -> dict:
+        """Read names and roles only, never plot summaries or episode information."""
+        if kind not in _MEDIA_TYPES or type(media_id) is not int or media_id < 1:
+            return {}
+        base, params, headers = self._request(cfg, cfg.api_key)
+        # Caller checks the current opt-in before every access. No credentials in cache.
+        cache_key = (base, kind, media_id)
+        old = self._credits.get(cache_key)
+        if old and old[0] > monotonic():
+            return old[1]
+        params["language"] = "zh-CN"
+        try:
+            async with self._http() as client:
+                response = await client.get(f"{base}/{kind}/{media_id}/credits", params=params, headers=headers)
+                response.raise_for_status()
+                payload = response.json()
+        except (httpx.HTTPError, ValueError):
+            return {}
+        output = {}
+        for section in ("cast", "crew"):
+            rows = payload.get(section) if isinstance(payload, dict) else None
+            if not isinstance(rows, list):
+                continue
+            for row in rows[:24]:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    name = _NAME.validate_python(row.get("name"), strict=True)
+                except ValidationError:
+                    continue
+                if section == "crew":
+                    job = row.get("job")
+                    if job in ("Director", "Writer", "Screenplay"):
+                        output.setdefault("导演" if job == "Director" else "编剧", []).append(name)
+                    continue
+                try:
+                    role = _NAME.validate_python(row.get("character"), strict=True)
+                except ValidationError:
+                    role = ""
+                output.setdefault("演员", []).append({"name": name, "role": role})
+        if output:
+            if len(self._credits) >= 32:
+                self._credits.pop(next(iter(self._credits)))
+            self._credits[cache_key] = (monotonic() + 900, output)
+        return output
+
+    @staticmethod
+    def _request(cfg, api_key: str):
+        base = cfg.base_url.rstrip("/") if cfg and cfg.base_url else "https://api.themoviedb.org/3"
+        params, headers = {}, {"Accept": "application/json"}
+        if api_key.count(".") == 2 or (cfg and cfg.options.get("auth") == "bearer"):
+            headers["Authorization"] = f"Bearer {api_key}"
+        else:
+            params["api_key"] = api_key
+        return base, params, headers
 
     async def search(self, query: str, media_type: str | None = None) -> list[dict]:
         if media_type is not None and media_type not in _MEDIA_TYPES:
@@ -47,13 +108,9 @@ class TmdbAdapter(_HttpAdapter):
         api_key = (cfg.api_key if cfg else "") or os.getenv("TMDB_API_KEY", "")
         if not api_key:
             return []
-        base = cfg.base_url.rstrip("/") if cfg and cfg.base_url else "https://api.themoviedb.org/3"
+        base, params, headers = self._request(cfg, api_key)
         endpoint = media_type or "multi"
-        params, headers = {"query": query}, {"Accept": "application/json"}
-        if api_key.count(".") == 2 or (cfg and cfg.options.get("auth") == "bearer"):
-            headers["Authorization"] = f"Bearer {api_key}"
-        else:
-            params["api_key"] = api_key
+        params["query"] = query
         try:
             async with self._http() as client:
                 response = await client.get(f"{base}/search/{endpoint}", params=params,
@@ -114,7 +171,7 @@ class DoubanAdapter(_HttpAdapter):
                 response.raise_for_status()
                 payload = response.json()
         except (httpx.HTTPError, ValueError):
-            logger.warning("Douban search failed", exc_info=True)
+            logger.warning("Douban search failed")
             return []
         items = payload if isinstance(payload, list) else (payload.get("subjects", payload.get("results", []))
                                                             if isinstance(payload, dict) else [])
@@ -170,15 +227,33 @@ def _item(row: Any) -> dict:
     return result
 
 
+def _consistent_key(item: dict) -> bool:
+    """Legacy title merges could retain a different TMDB version’s key and rating."""
+    key = item.get("media_key") or ""
+    return not key.startswith("tmdb:") or key == f"tmdb:{item.get('media_type')}:{item.get('tmdb_id')}"
+
+
+def _conflicts(left: dict, right: dict) -> bool:
+    # A status update or a legacy row may carry only the identical canonical key.
+    for item in (left, right):
+        if item.get("tmdb_id") is None and left.get("media_key") == right.get("media_key"):
+            continue
+        if not _consistent_key(item):
+            return True
+    return any(left.get(k) and right.get(k) and left[k] != right[k]
+               for k in ("media_type", "year", "tmdb_id", "imdb_id", "douban_id"))
+
+
 class CineCatalogService:
     def __init__(self, db: Database, tmdb: MediaSearchAdapter | None = None,
-                 douban: MediaSearchAdapter | None = None) -> None:
+                 douban: MediaSearchAdapter | None = None, plugins: MediaSearchAdapter | None = None) -> None:
         self.db, self.tmdb, self.douban = db, tmdb, douban
+        self.plugins = plugins
 
     async def search(self, query: str, media_type: str | None = None) -> list[dict]:
         if media_type is not None and media_type not in _MEDIA_TYPES:
             return []
-        adapters = [adapter for adapter in (self.tmdb, self.douban) if adapter is not None]
+        adapters = [adapter for adapter in (self.tmdb, self.douban, self.plugins) if adapter is not None]
         batches = await asyncio.gather(*(adapter.search(query, media_type) for adapter in adapters),
                                        return_exceptions=True)
         external = []
@@ -190,7 +265,9 @@ class CineCatalogService:
         if not external:
             with closing(self.db.connect()) as conn:
                 pattern = f"%{query.casefold()}%"
-                rows = conn.execute("SELECT * FROM media_items WHERE lower(title) LIKE ? OR lower(COALESCE(original_title, '')) LIKE ? ORDER BY updated_at DESC LIMIT 100",
+                # Plugin results are live-only in search. Keep saved items accessible in the library.
+                rows = conn.execute("SELECT * FROM media_items WHERE media_key NOT LIKE 'plugin:%' AND "
+                                    "(lower(title) LIKE ? OR lower(COALESCE(original_title, '')) LIKE ?) ORDER BY updated_at DESC LIMIT 100",
                                     (pattern, pattern)).fetchall()
             return [_item(row) for row in rows if (media_type is None or row["media_type"] == media_type)
                     and query.casefold() in f"{row['title']} {row['original_title'] or ''}".casefold()]
@@ -204,7 +281,13 @@ class CineCatalogService:
             except (ValueError, TypeError):
                 year = None
             identity = (kind, re.sub(r"\W+", "", title.casefold()), year)
-            index = keys.get(key, titles.get(identity))
+            index = keys.get(key)
+            if index is None and year is not None:
+                candidates = titles.get(identity, set())
+                if len(candidates) == 1:
+                    index = next(iter(candidates))
+            if index is not None and _conflicts(merged[index], row):
+                index = None
             row = {**row, "year": year, "external_ratings": row.get("external_ratings", {})}
             if index is None:
                 index = len(merged)
@@ -218,15 +301,15 @@ class CineCatalogService:
                                  "external_ratings": {**row["external_ratings"], **prior.get("external_ratings", {})},
                                  "genres": prior.get("genres") or row.get("genres", [])}
             keys[key] = keys[merged[index]["media_key"]] = index
-            titles[identity] = index
+            titles.setdefault(identity, set()).add(index)
         result = []
         for row in merged:
             try:
                 media = MediaRef.model_validate(row)
+                previous = self._existing(media)
             except (ValueError, TypeError):
                 logger.warning("Discarding invalid cinema search result")
                 continue
-            previous = self._existing(media)
             status = previous["watch_status"] if previous else "none"
             result.append(self.upsert_media_status(media, status, row.get("external_ratings"),
                                                     row.get("poster_url"), row.get("genres") or None))
@@ -234,11 +317,24 @@ class CineCatalogService:
 
     def _existing(self, media: MediaRef) -> dict | None:
         with closing(self.db.connect()) as conn:
+            ref = media.model_dump()
             row = conn.execute("SELECT * FROM media_items WHERE media_key=?", (media.media_key,)).fetchone()
-            if row is None and media.year is not None:
-                row = conn.execute("SELECT * FROM media_items WHERE lower(title)=lower(?) AND year IS ? AND media_type=? ORDER BY updated_at DESC LIMIT 1",
-                                   (media.title, media.year, media.media_type)).fetchone()
-        return _item(row) if row is not None else None
+            if row is not None:
+                if _conflicts(dict(row), ref):
+                    raise ValueError("Media key belongs to a different version")
+                return _item(row)
+            if media.tmdb_id:
+                row = conn.execute("SELECT * FROM media_items WHERE media_type=? AND tmdb_id=? "
+                                   "ORDER BY media_key=? DESC LIMIT 1",
+                                   (media.media_type, media.tmdb_id, f"tmdb:{media.media_type}:{media.tmdb_id}")).fetchone()
+                if row is not None and not _conflicts(dict(row), ref):
+                    return _item(row)
+            if media.year is not None:
+                rows = conn.execute("SELECT * FROM media_items WHERE lower(title)=lower(?) AND year=? "
+                                    "AND media_type=? LIMIT 2", (media.title, media.year, media.media_type)).fetchall()
+                if len(rows) == 1 and not _conflicts(dict(rows[0]), ref):
+                    return _item(rows[0])
+        return None
 
     def ensure_media(self, media_ref: MediaRef) -> dict:
         """Find or insert metadata without resetting a canonical item's status."""

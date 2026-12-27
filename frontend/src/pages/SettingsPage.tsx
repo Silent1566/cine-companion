@@ -36,8 +36,11 @@ import {
   type SavedChatConfig,
 } from "../api/configHelpers";
 import { useAppStore } from "../stores/appStore";
+import { associationFor, canSaveAssociation, changeTarget, type CapabilityCatalog, type ModelAssociation } from "../api/modelAssociation";
+import { ModelCapabilities } from "../components/ModelCapabilities";
 import { LocalAiPanel } from "../components/LocalAiPanel";
 import { McpSettingsPanel } from "../components/McpSettingsPanel";
+import { WebHTVIntegration } from "../components/WebHTVIntegration";
 import "./SettingsPage.css";
 
 const otherSlots = ["vision", "memory", "embedding", "tts", "stt", "tmdb", "douban"] as const;
@@ -137,6 +140,9 @@ export function SettingsPage() {
 
   // Dedicated chat model state (API key stays in memory only, never localStorage/URL/logs)
   const [chatDraft, setChatDraft] = useState<ChatSlotDraft>(emptyChatDraft);
+  const [catalog, setCatalog] = useState<CapabilityCatalog | null>(null);
+  const [association, setAssociation] = useState<ModelAssociation>({ slots: [] });
+  const [dedicated, setDedicated] = useState<string[]>([]);
   const [keyBoundBaseUrl, setKeyBoundBaseUrl] = useState("");
   const [savedChat, setSavedChat] = useState<SavedChatConfig>(emptySavedChat);
   const [chatVerifyStatus, setChatVerifyStatus] = useState<ChatVerifyStatus>("idle");
@@ -220,6 +226,7 @@ export function SettingsPage() {
       clear_api_key: false,
     };
     setChatDraft(nextDraft);
+    setAssociation(associationFor(chatItem));
     setKeyBoundBaseUrl("");
     setTestedDraftPayload(null);
     const verified = useAppStore.getState().chatModelVerified;
@@ -241,6 +248,9 @@ export function SettingsPage() {
     setServiceConfigLoaded(false);
     setSavedChat(emptySavedChat);
     setChatDraft(emptyChatDraft);
+    setAssociation({ slots: [] });
+    setCatalog(null);
+    setDedicated([]);
     setKeyBoundBaseUrl("");
     setTestedDraftPayload(null);
     setSavedConfigVerified(false);
@@ -254,6 +264,7 @@ export function SettingsPage() {
 
   const applyOtherSlotsFromServer = useCallback((allSlots: ProviderConfig[]) => {
     const configured = new Map(allSlots.map(item => [item.slot, item]));
+    setDedicated(allSlots.filter(item => item.slot !== "chat").map(item => item.slot));
     setOtherProviders(
       otherSlots.map(slot => {
         const item = configured.get(slot);
@@ -272,12 +283,13 @@ export function SettingsPage() {
   const loadSettingsData = useCallback(async (expectedServiceEpoch: number, activeServiceBaseUrl: string): Promise<boolean> => {
     try {
       const [providerResult, avatarResult, personaResult] = await Promise.all([
-        api.get<{ slots: ProviderConfig[] }>("/api/v1/config/providers"),
+        api.get<{ slots: ProviderConfig[]; capability_catalog?: CapabilityCatalog }>("/api/v1/config/providers?include_catalog=true"),
         api.get<{ avatars: AvatarAsset[] }>("/api/v1/avatars"),
         api.get<Persona[]>("/api/v1/personas"),
       ]);
       if (!mountedRef.current || expectedServiceEpoch !== serviceEpochRef.current) return false;
       const allSlots = providerResult.slots ?? [];
+      setCatalog(providerResult.capability_catalog ?? null);
       applyChatFromServer(allSlots.find(item => item.slot === "chat"), activeServiceBaseUrl);
       applyOtherSlotsFromServer(allSlots);
       setAvatars(avatarResult.avatars ?? []);
@@ -462,6 +474,7 @@ export function SettingsPage() {
     chatOpEpochRef.current += 1;
     const nextState = applyChatDraftChange({ draft: chatDraft, keyBoundBaseUrl }, patch);
     setChatDraft(nextState.draft);
+    setAssociation(current => changeTarget(current, chatDraft, nextState.draft));
     setKeyBoundBaseUrl(nextState.keyBoundBaseUrl);
     setTestedDraftPayload(null);
     if (nextState.clearedDraftKey) {
@@ -552,6 +565,10 @@ export function SettingsPage() {
       setChatFeedback({ kind: "error", text: issue instanceof Error ? issue.message : "请检查对话模型表单内容。" });
       return;
     }
+    if (catalog && !canSaveAssociation(association, payload)) {
+      setChatFeedback({ kind: "error", text: "请检查所选能力，并确认影片帧的发送目标。" });
+      return;
+    }
     const exactPayloadVerified =
       (chatVerifyStatus === "verified" && areChatPayloadsEqual(testedDraftPayload, payload)) ||
       (savedConfigVerified && isPayloadMatchingSavedConfig(payload, savedChat));
@@ -561,7 +578,7 @@ export function SettingsPage() {
     setChatSaving(true);
     try {
       const result = await api.put<{ slots: ProviderConfig[] }>("/api/v1/config/providers", {
-        slots: [payload],
+        slots: [catalog ? { ...payload, association } : payload],
       });
       if (!mountedRef.current || opEpoch !== chatOpEpochRef.current || svcEpoch !== serviceEpochRef.current) return;
       const updatedChat = (result.slots ?? []).find(item => item.slot === "chat");
@@ -588,6 +605,7 @@ export function SettingsPage() {
         setChatModelVerified(null);
       }
       applyChatFromServer(updatedChat, activeServiceBase);
+      setDedicated(result.slots.filter(item => item.slot !== "chat").map(item => item.slot));
       const prevInfo = useAppStore.getState().serviceInfo;
       setServiceInfo({
         version: prevInfo?.version ?? "",
@@ -598,11 +616,11 @@ export function SettingsPage() {
         kind: "success",
         text: (
           payload.api_key === ""
-            ? `对话模型已保存（${payload.model} · 无密钥模式），其余能力槽位未受影响。`
+            ? `对话模型已保存（${payload.model} · 无密钥模式）。`
             : payload.api_key
               ? `对话模型与新密钥已保存（${payload.model}），密钥仅存于本机后端。`
               : `对话模型已保存（${payload.model}），继续保留该地址下已存密钥。`
-        ) + (verifiedSaved ? " 当前保存配置已验证。" : " 配置变更尚未测试验证，如需确认连通性请点击「测试连接」。"),
+        ) + (catalog ? " 能力关联已保存。" : "") + (verifiedSaved ? " 文字连接已验证。" : " 尚未验证文字连接。"),
       });
     } catch (issue) {
       if (!mountedRef.current || opEpoch !== chatOpEpochRef.current || svcEpoch !== serviceEpochRef.current) return;
@@ -795,6 +813,16 @@ export function SettingsPage() {
               <span className={`status-pill ${modelPill.cls}`}>{modelPill.text}</span>
             </div>
           </div>
+          <WebHTVIntegration
+            serviceBaseUrl={storedBaseUrl}
+            serviceConnected={serviceStatus === "connected" && !serviceBusy}
+            authRequired={serviceInfo?.authRequired ?? false}
+            onTestConnection={async () => {
+              const result = await api.get<{ auth_required: boolean }>("/api/v1/health");
+              const roles = await api.get<Persona[]>("/api/v1/personas");
+              return { authRequired: result.auth_required, personaNames: roles.map(role => role.name) };
+            }}
+          />
 
           {/* 1. Primary Dedicated Chat Model Card */}
           <section className="settings-section panel chat-model-card" aria-labelledby="chat-model-heading">
@@ -909,6 +937,16 @@ export function SettingsPage() {
                 </div>
               )}
 
+              {serviceConfigLoaded && !catalog ? (
+                <p className="field-hint">当前影伴服务版本不支持模型关联，请升级服务或使用下方独立槽位。</p>
+              ) : (
+                <ModelCapabilities
+                  target={chatDraft} catalog={catalog ?? {}} value={association} dedicated={dedicated}
+                  disabled={chatDisabled || otherBusy}
+                  onChange={next => { setAssociation(next); setChatFeedback(null); }}
+                />
+              )}
+
               {chatFeedback && (
                 <div
                   className={`inline-callout ${chatFeedback.kind === "success" ? "success" : "error"}`}
@@ -921,7 +959,7 @@ export function SettingsPage() {
 
               <div className="chat-model-actions">
                 <span className="field-hint">
-                  点击「测试连接」会向当前地址发送极短无隐私测试请求，不保存配置，也不发送聊天历史。
+                  「测试连接」仅发送极短无隐私的文字请求，不发送图片、录音或聊天历史，也不保存关联。
                 </span>
                 <div className="action-buttons">
                   <button
@@ -936,7 +974,7 @@ export function SettingsPage() {
                   <button
                     type="submit"
                     className="button button-primary"
-                    disabled={chatDisabled || chatSaving || chatVerifyStatus === "testing"}
+                    disabled={chatDisabled || otherBusy || (!!catalog && !canSaveAssociation(association, chatDraft))}
                   >
                     <Save size={15} />
                     {chatSaving ? "保存中…" : "保存对话模型"}
@@ -1040,7 +1078,7 @@ export function SettingsPage() {
             <div className="section-title-row">
               <div>
                 <h2 id="other-slots-heading"><Cloud size={18} />其他能力槽位</h2>
-                <p>视觉、记忆、语音和影视资料槽位可按需配置。对话模型已独立至上方表单；留空密钥不会覆盖服务端已有值。</p>
+                <p>仅在需要单独的服务时填写。独立配置优先于上方的模型关联，留空密钥会保留已有值。TMDB、豆瓣不参与关联。</p>
               </div>
               <button
                 type="button"
